@@ -67,6 +67,13 @@ export function useLiveExercise({
   setNumber = 1,
   /** When set, play this video URL instead of opening the webcam (debug / offline). */
   videoSrc = null,
+  /**
+   * When playing `videoSrc`, loop forever (live admin debug) or play once
+   * (Quick Analysis). Webcam path ignores this.
+   */
+  videoLoop = true,
+  /** Optional start time (seconds) when playing `videoSrc` once / trimmed. */
+  videoStartSec = 0,
   onRepCountChange,
   onStateChange,
   onRepComplete,
@@ -169,7 +176,7 @@ export function useLiveExercise({
       try {
         if (videoSrc) {
           video.srcObject = null;
-          video.loop = true;
+          video.loop = videoLoop !== false;
           video.muted = true;
           video.playsInline = true;
           video.src = videoSrc;
@@ -193,6 +200,24 @@ export function useLiveExercise({
             video.addEventListener('loadeddata', onReady);
             video.addEventListener('error', onErr);
           });
+          if (cancelled) return;
+          const startAt = Math.max(0, Number(videoStartSec) || 0);
+          if (startAt > 0.05) {
+            try {
+              video.currentTime = startAt;
+              await new Promise((resolve) => {
+                const done = () => {
+                  video.removeEventListener('seeked', done);
+                  resolve();
+                };
+                video.addEventListener('seeked', done);
+                // Some browsers seek synchronously and never fire seeked.
+                window.setTimeout(done, 400);
+              });
+            } catch {
+              /* play from wherever we landed */
+            }
+          }
           if (cancelled) return;
           await video.play();
         } else {
@@ -332,7 +357,7 @@ export function useLiveExercise({
       try { trackerRef.current?.reset?.(); } catch { /* noop */ }
       stop();
     };
-  }, [active, exerciseId, voice, uiHz, videoSrc, targetReps, targetSets, restSeconds, targetSeconds, setNumber, stop]);
+  }, [active, exerciseId, voice, uiHz, videoSrc, videoLoop, videoStartSec, targetReps, targetSets, restSeconds, targetSeconds, setNumber, stop]);
 
   // Keep the live tracker in sync if the planned rep count changes mid-session.
   useEffect(() => {

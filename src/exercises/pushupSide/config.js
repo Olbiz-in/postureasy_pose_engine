@@ -42,6 +42,10 @@ export const SIDE_PUSHUP_CFG = {
   side_switch_vis_margin: 0.9,
 
   pushup_max_reps: 0,
+
+  // Soft side-profile setup — cue only; movement skips the hold.
+  stance_hold_sec: 1.0,
+  stance_movement_start_angle: 145,
 };
 
 export const SIDE_PUSHUP_FEEDBACK = {

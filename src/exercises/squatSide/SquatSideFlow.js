@@ -16,6 +16,12 @@ import { CFG, nowSec, COLOR_GREEN, COLOR_AMBER, COLOR_RED } from '../squat/confi
 import { VoiceManager } from '../../core/voiceManager.js';
 import { primeSetIntro } from '../../core/sessionVoice.js';
 import { RepeatMistakeGate } from '../common/repeatMistakeGate.js';
+import {
+  announceRepNow,
+  buildCoachCues,
+  gatedMistakeText,
+  mistakesCoachingAllowed,
+} from '../common/liveCoaching.js';
 import { TORSO_FORWARD_BEND_MSG } from '../squat/torsoMonitor.js';
 import { lockSideTempoGateAtStance } from './draw.js';
 
@@ -65,6 +71,8 @@ function _baseResult(phase, overrides = {}) {
     squatTracker:       null,
     runAnalysis:        false,
     activeFeedback:     '',
+    mistake:            '',
+    feedback:           '',
     repCount:           0,
     hipX: null, hipY: null, kneeX: null, kneeY: null, shoulderW: null,
     stancePassedChecks: {},
@@ -83,9 +91,12 @@ export class SquatSideFlow {
     this._torsoMon = new TorsoBendSideRepMonitor();
     this._mistakeGate = new RepeatMistakeGate();
     this._wasInSquat = false;
+    this._wasReachedFull = false;
     this._phase = SIDE_PHASE.WAITING_FOR_PERSON;
     this._repCount = 0;
     this._activeFeedback = '';
+    this._mistakeText = '';
+    this._announcedValidRep = 0;
     this._stancePassHoldStart = -1;
     this._legsEnteredAt = -1;
     this._readyStart = -1;
@@ -107,6 +118,34 @@ export class SquatSideFlow {
   _speakQueued(text, opts) {
     if (!this._voiceEnabled) return false;
     return this._voice.speakQueued(text, opts);
+  }
+
+  /** Soft stance escape — bent profile leg means the squat already started. */
+  _isSquattingMovement(landmarks) {
+    const leg = checkSideLegStraight(landmarks);
+    return !!(leg?.vis && Number.isFinite(leg.angle) && leg.angle < 140);
+  }
+
+  _beginExercise(landmarks, h, { fromMovement = false } = {}) {
+    const sq = this._sq;
+    const coords = getSideSquatCoords(landmarks);
+    this._stancePassHoldStart = -1;
+    this._readyStart = nowSec();
+    if (!this._stanceOkVoiceSent && !fromMovement) {
+      this._stanceOkVoiceSent = true;
+      this._speak(VOICE_MSG.stance_ok, { key: 'side_stance_ok', cooldownMs: 0, immediate: true });
+    }
+    if (!this._doRepOneVoiceSent) {
+      this._doRepOneVoiceSent = true;
+      if (fromMovement) {
+        this._speak(VOICE_MSG.do_rep_one, { key: 'side_do_rep_one', cooldownMs: 0, immediate: true });
+      } else {
+        this._speakQueued(VOICE_MSG.do_rep_one, { key: 'side_do_rep_one' });
+      }
+    }
+    if (coords) lockSideTempoGateAtStance(sq, coords.vis, h);
+    this._lastSeenRep = 0;
+    this._advancePhase(SIDE_PHASE.EXERCISE_ACTIVE);
   }
 
   _advancePhase(newPhase) {
@@ -135,7 +174,11 @@ export class SquatSideFlow {
       formScore,
       ready: [SIDE_PHASE.EXERCISE_ACTIVE, SIDE_PHASE.DONE].includes(fr.phase),
       posture: fr.statusKind === 'ok' ? 'correct' : 'warning',
-      cues: [{ level, text: cueText }],
+      cues: buildCoachCues({
+        status: cueText,
+        statusKind: fr.statusKind,
+        mistakeText: fr.mistake || null,
+      }),
       feedback: fr.activeFeedback || null,
       skeletonColor: fr.boneColor || colors[level] || colors.ok,
       drawGuideBox: fr.drawGuideBox,
@@ -173,22 +216,19 @@ export class SquatSideFlow {
           sideVis: body.vis,
         });
       }
-      this._legsEnteredAt = now;
-      this._stancePassHoldStart = -1;
-      this._speak(VOICE_MSG.legs_begin, { key: 'side_legs_begin', cooldownMs: 0, immediate: true });
-      this._advancePhase(SIDE_PHASE.LEGS_CHECK);
-      return _baseResult(SIDE_PHASE.LEGS_CHECK, {
-        poseDetected: true, landmarks,
-        status: 'Checking your leg…', statusKind: 'info',
-        drawGuideBox: false, boneColor: COLOR_GREEN,
-        sideVis: body.vis,
-        currentStanceCheck: 'legs',
-      });
+      // No stance gate — body visible → count immediately.
+      this._beginExercise(landmarks, h, { fromMovement: false });
+      // Fall through to EXERCISE_ACTIVE on the same frame.
     }
 
-    if (cur === SIDE_PHASE.LEGS_CHECK) {
+    // Legacy stance phases — skip straight to counting.
+    if (
+      cur === SIDE_PHASE.LEGS_CHECK
+      || cur === SIDE_PHASE.STANCE_STANDING_STRAIGHT
+      || cur === SIDE_PHASE.READY_TO_START
+      || this._phase === SIDE_PHASE.READY_TO_START
+    ) {
       if (!landmarks) {
-        this._stancePassHoldStart = -1;
         this._advancePhase(SIDE_PHASE.WAITING_FOR_PERSON);
         return _baseResult(SIDE_PHASE.WAITING_FOR_PERSON, {
           poseDetected: false, landmarks: null,
@@ -196,58 +236,8 @@ export class SquatSideFlow {
           drawGuideBox: false,
         });
       }
-      const body = validateSideBody(landmarks);
-      if (!body.ready) {
-        this._stancePassHoldStart = -1;
-        this._advancePhase(SIDE_PHASE.WAITING_FOR_PERSON);
-        return _baseResult(SIDE_PHASE.WAITING_FOR_PERSON, {
-          poseDetected: true, landmarks,
-          status: body.message || VOICE_MSG.body_not_visible, statusKind: 'fail',
-          drawGuideBox: false, boneColor: COLOR_AMBER,
-          sideVis: body.vis,
-        });
-      }
-
-      const leg = checkSideLegStraight(landmarks);
-      const announced = this._legsEnteredAt >= 0 && now - this._legsEnteredAt >= STANCE_ANNOUNCE_SEC;
-      if (!leg.ok) {
-        this._stancePassHoldStart = -1;
-        this._speak(leg.feedback, { key: 'side_' + (leg.key || 'legs'), cooldownMs: VOICE_CD_MS });
-        return _baseResult(cur, {
-          poseDetected: true, landmarks,
-          status: leg.feedback, statusKind: 'warn',
-          drawGuideBox: false, boneColor: COLOR_AMBER,
-          sideVis: leg.vis,
-          currentStanceCheck: 'legs',
-          activeFeedback: leg.feedback,
-        });
-      }
-      if (announced) {
-        if (this._stancePassHoldStart < 0) this._stancePassHoldStart = now;
-        if (now - this._stancePassHoldStart >= STANCE_PASS_HOLD_SEC) {
-          this._stancePassHoldStart = -1;
-          this._speakQueued(VOICE_MSG.legs_ok, { key: 'side_legs_ok' });
-          this._speakQueued(VOICE_MSG.upright_begin, { key: 'side_upright_begin' });
-          this._advancePhase(SIDE_PHASE.STANCE_STANDING_STRAIGHT);
-          return _baseResult(SIDE_PHASE.STANCE_STANDING_STRAIGHT, {
-            poseDetected: true, landmarks,
-            status: 'Leg locked. Stand straight…', statusKind: 'ok',
-            drawGuideBox: false, boneColor: COLOR_GREEN,
-            stanceData: runSideStandingCheck(landmarks),
-            sideVis: leg.vis,
-            currentStanceCheck: 'standing_straight',
-          });
-        }
-      } else {
-        this._stancePassHoldStart = -1;
-      }
-      return _baseResult(cur, {
-        poseDetected: true, landmarks,
-        status: announced ? 'Leg looks straight — hold…' : 'Checking your leg…',
-        statusKind: 'ok',
-        drawGuideBox: false, boneColor: COLOR_GREEN,
-        sideVis: leg.vis,
-        currentStanceCheck: 'legs',
+      this._beginExercise(landmarks, h, {
+        fromMovement: this._isSquattingMovement(landmarks),
       });
     }
 
@@ -261,57 +251,6 @@ export class SquatSideFlow {
 
     const checks = runSideStandingCheck(landmarks);
     const coords = getSideSquatCoords(landmarks);
-
-    if (cur === SIDE_PHASE.STANCE_STANDING_STRAIGHT) {
-      const passed = checks.checkOk.standing_straight;
-
-      if (passed) {
-        if (this._stancePassHoldStart < 0) this._stancePassHoldStart = now;
-        if (now - this._stancePassHoldStart >= STANCE_PASS_HOLD_SEC) {
-          this._stancePassHoldStart = -1;
-          this._stanceOkVoiceSent = false;
-          this._doRepOneVoiceSent = false;
-          this._readyStart = now;
-          this._advancePhase(SIDE_PHASE.READY_TO_START);
-        }
-      } else {
-        this._stancePassHoldStart = -1;
-        this._speak(STANDING_GENERIC_VOICE, {
-          key: 'side_standing_straight', cooldownMs: VOICE_CD_MS,
-        });
-      }
-
-      return _baseResult(cur, {
-        poseDetected: true, landmarks,
-        status: passed ? 'Standing straight ✓' : 'Fixing: stand straight',
-        statusKind: passed ? 'ok' : 'warn',
-        drawGuideBox: false,
-        boneColor: passed ? COLOR_GREEN : COLOR_AMBER,
-        stanceData: checks,
-        sideVis: checks.vis,
-        stancePassedChecks: { standing_straight: passed },
-        currentStanceCheck: 'standing_straight',
-      });
-    }
-
-    if (cur === SIDE_PHASE.READY_TO_START) {
-      // Stance is already locked. Start the exercise on this frame.
-      if (!this._stanceOkVoiceSent) {
-        this._stanceOkVoiceSent = true;
-        this._speak(VOICE_MSG.stance_ok, { key: 'side_stance_ok', cooldownMs: 0, immediate: true });
-      }
-
-      if (!this._doRepOneVoiceSent) {
-        this._doRepOneVoiceSent = true;
-        this._speakQueued(VOICE_MSG.do_rep_one, { key: 'side_do_rep_one' });
-      }
-
-      if (coords) {
-        lockSideTempoGateAtStance(sq, coords.vis, h);
-      }
-      this._lastSeenRep = 0;
-      this._advancePhase(SIDE_PHASE.EXERCISE_ACTIVE);
-    }
 
     if (this._phase === SIDE_PHASE.EXERCISE_ACTIVE) {
       if (!coords) {
@@ -328,6 +267,7 @@ export class SquatSideFlow {
 
       const prevCount = sq.count;
       const wasInSquat = this._wasInSquat;
+      const wasReachedFull = this._wasReachedFull;
       const formChecks = runSideFormChecks(landmarks, sq._inSquat);
 
       sq.update(hipY, kneeY, footY, sw, leftGap, rightGap);
@@ -341,19 +281,38 @@ export class SquatSideFlow {
           kneeMon.onRepStart();
           torsoMon.onRepStart();
           this._mistakeGate.startRep();
+          this._wasReachedFull = false;
         }
         kneeMon.updateFrame(landmarks);
         torsoMon.updateFrame(landmarks);
       } else if (wasInSquat && sq.count === prevCount) {
         kneeMon.onRepCancelled();
         torsoMon.onRepCancelled();
+        this._wasReachedFull = false;
       }
       this._wasInSquat = sq._inSquat;
+
+      if (sq._inSquat && sq.reachedFull && !wasReachedFull) {
+        this._wasReachedFull = true;
+        const n = sq.count + 1;
+        if (n > this._announcedValidRep) {
+          this._announcedValidRep = n;
+          announceRepNow((text, opts) => this._speak(text, opts), n, `side_squat_rep_${n}`);
+        }
+      } else if (sq.reachedFull) {
+        this._wasReachedFull = true;
+      }
 
       if (sq.count > prevCount) {
         const n = sq.count;
         this._repCount = n;
         this._lastSeenRep = n;
+        this._wasReachedFull = false;
+
+        if (n > this._announcedValidRep) {
+          this._announcedValidRep = n;
+          announceRepNow((text, opts) => this._speak(text, opts), n, `side_squat_rep_${n}`);
+        }
 
         const lastRep = sq.repMetrics[sq.repMetrics.length - 1];
         const speedKey = getRepSpeedWarningKey(sq);
@@ -366,9 +325,20 @@ export class SquatSideFlow {
           lastRep?.too_deep && VOICE_MSG.too_deep,
           ...warnings.map((w) => w.text),
         ]));
-        if (tooEarly && repeated.has(VOICE_MSG.too_early)) {
-          this._speakQueued(VOICE_MSG.too_early, { key: 'side_too_early' });
-          this._activeFeedback = VOICE_MSG.too_early;
+
+        if (mistakesCoachingAllowed(n - 1)) {
+          if (tooEarly && repeated.has(VOICE_MSG.too_early)) {
+            this._speak(VOICE_MSG.too_early, { key: 'side_too_early', cooldownMs: VOICE_CD_MS });
+            this._activeFeedback = VOICE_MSG.too_early;
+            this._mistakeText = VOICE_MSG.too_early;
+          } else {
+            const warning = warnings.find((w) => repeated.has(w.text));
+            if (warning) {
+              this._speak(warning.text, { key: 'side_' + warning.key, cooldownMs: VOICE_CD_MS });
+              this._activeFeedback = warning.text;
+              this._mistakeText = warning.text;
+            }
+          }
         }
 
         const target = this._targetReps;
@@ -383,36 +353,29 @@ export class SquatSideFlow {
             status: 'Exercise complete!', statusKind: 'ok',
             drawGuideBox: false, boneColor: COLOR_GREEN,
             squatTracker: sq, runAnalysis: false,
-            activeFeedback: 'Well done!', repCount: n,
+            activeFeedback: 'Well done!', mistake: '', feedback: 'Well done!',
+            repCount: n,
             hipX, hipY, kneeX, kneeY, shoulderW: sw,
             stanceData: checks,
             sideVis: coords.vis,
             stancePassedChecks: { standing_straight: true },
           });
         }
-
-        const warning = warnings.find((w) => repeated.has(w.text));
-        if (warning) {
-          this._speakQueued(warning.text, { key: 'side_' + warning.key });
-          this._activeFeedback = warning.text;
-        }
-
-        const nextRep = n + 1;
-        this._speakQueued(`Do rep ${nextRep}.`, { key: `side_do_rep_${nextRep}` });
       }
 
       let feedbackText = '';
       let feedbackKey = '';
+      const coachOk = mistakesCoachingAllowed(sq.count);
 
       if (!sq.isCalibrated && !sq._inSquat) {
         feedbackText = `Stand tall to calibrate (${sq.calibrationPct}%)`;
         feedbackKey = 'calibrate';
         this._activeFeedback = feedbackText;
         this._speak(VOICE_MSG.calibrate, { key: 'side_calibrate', cooldownMs: VOICE_CD_MS });
-      } else if (sq.tooDeep && this._mistakeGate.claim(VOICE_MSG.too_deep)) {
+      } else if (coachOk && sq.tooDeep && this._mistakeGate.claim(VOICE_MSG.too_deep)) {
         feedbackText = VOICE_MSG.too_deep;
         feedbackKey = 'too_deep';
-      } else {
+      } else if (coachOk) {
         const sw2 = sq.activeSpeedWarning;
         if (sw2) {
           if (sw2.includes('fast')) {
@@ -429,33 +392,39 @@ export class SquatSideFlow {
         }
       }
 
-      if (feedbackText) {
+      if (feedbackText && feedbackKey !== 'calibrate') {
         this._activeFeedback = feedbackText;
+        this._mistakeText = gatedMistakeText(sq.count, feedbackText) || this._mistakeText;
         if (feedbackKey === 'too_deep') {
           this._speak(feedbackText, { key: 'side_' + feedbackKey, cooldownMs: VOICE_CD_MS });
         }
+      } else if (!feedbackText && !coachOk) {
+        this._mistakeText = '';
       }
 
       let boneColor = COLOR_GREEN;
       if (sq.tooDeep) boneColor = COLOR_RED;
       else if (sq._inSquat && formChecks.allCues.length > 0) boneColor = COLOR_AMBER;
 
+      const mistake = gatedMistakeText(sq.count, this._mistakeText) || '';
       return _baseResult(SIDE_PHASE.EXERCISE_ACTIVE, {
         poseDetected: true, landmarks,
         status: feedbackText || (sq._inSquat ? 'Exercising' : (sq.isCalibrated ? 'Not exercising' : `Stand tall to calibrate (${sq.calibrationPct}%)`)),
-        statusKind: feedbackText ? 'warn' : 'ok',
+        statusKind: feedbackText && feedbackKey !== 'calibrate' ? 'warn' : 'ok',
         activity: sq._inSquat ? 'exercising' : 'not_exercising',
         drawGuideBox: false, boneColor,
         stanceData: checks,
         sideVis: coords.vis,
         squatTracker: sq, runAnalysis: true,
         activeFeedback: this._activeFeedback,
+        mistake,
+        feedback: this._activeFeedback,
         repCount: sq.count,
         hipX, hipY, kneeX, kneeY, shoulderW: sw,
         stancePassedChecks: { standing_straight: true },
         currentStanceCheck: null,
-        leanMistakeShown: this._mistakeGate.allows(TORSO_FORWARD_BEND_MSG),
-        tempoMistakeShown: this._mistakeGate.allows(speedKeyToMessage(sq.lastTempoResult)),
+        leanMistakeShown: coachOk && this._mistakeGate.allows(TORSO_FORWARD_BEND_MSG),
+        tempoMistakeShown: coachOk && this._mistakeGate.allows(speedKeyToMessage(sq.lastTempoResult)),
       });
     }
 
@@ -480,6 +449,9 @@ export class SquatSideFlow {
     this._torsoMon = new TorsoBendSideRepMonitor();
     this._mistakeGate.reset();
     this._wasInSquat = false;
+    this._wasReachedFull = false;
+    this._mistakeText = '';
+    this._announcedValidRep = 0;
     this._phase = SIDE_PHASE.WAITING_FOR_PERSON;
     this._stancePassHoldStart = -1;
     this._legsEnteredAt = -1;

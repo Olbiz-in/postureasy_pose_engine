@@ -3,8 +3,8 @@
 //
 // States (same order as shoulder press / lateral raise / front raise):
 //   WAITING_FOR_PERSON  — camera has noticed shoulders and ankles
-//   FEET_CHECK          — ankles about shoulder width; locks once, then stops
-//   UPRIGHT_CHECK       — standing tall; locks once, then stops
+//   FEET_CHECK          — ankles about shoulder width; soft hold, not a hard gate
+//   UPRIGHT_CHECK       — standing tall; soft hold, not a hard gate
 //   READY_TO_START      — stance is done; begin the exercise immediately
 //   EXERCISE_ACTIVE     — squat tracking; exercising vs standing idle
 //   DONE                — all reps complete
@@ -12,8 +12,8 @@
 // IMPORTANT RULES:
 //   1. No guide box and no head/toe requirement. If the camera notices the
 //      shoulders and ankles, that is enough to start setup.
-//   2. Feet are checked once. Standing straight is checked once. After both
-//      pass, those checks are not repeated and the exercise starts.
+//   2. Feet / upright are soft stance checks. If the user starts squatting
+//      during setup, skip the rest of stance and count / coach immediately.
 //   3. Voice repeated message cooldown = 10 seconds.
 //   4. Exercise voice: too fast, too slow, too deep, standing up too early,
 //      plus per-rep posture warnings (speed → knee → torso, one voice only).
@@ -21,7 +21,7 @@
 
 import {
   validateFullBodyVisibility, runAllStanceChecks,
-  checkShoulderAnkleWidth, evaluateSquatUpright,
+  checkShoulderAnkleWidth, evaluateSquatUpright, SQUAT_UPRIGHT,
   calibrateTorsoFromLandmarks, resetTorsoCalibration,
 } from './poseLogic';
 import { SquatRepTracker } from './SquatRepTracker.js';
@@ -33,6 +33,12 @@ import { LM, CFG, nowSec, COLOR_GREEN, COLOR_AMBER, COLOR_RED } from './config.j
 import { VoiceManager } from '../../core/voiceManager.js';
 import { primeSetIntro } from '../../core/sessionVoice.js';
 import { RepeatMistakeGate } from '../common/repeatMistakeGate.js';
+import {
+  announceRepNow,
+  buildCoachCues,
+  gatedMistakeText,
+  mistakesCoachingAllowed,
+} from '../common/liveCoaching.js';
 import { lockTempoGateAtStance } from './draw.js';
 
 // ── Phase constants ───────────────────────────────────────────────────────────
@@ -107,6 +113,8 @@ function _baseResult(phase, overrides = {}) {
     squatTracker:       null,
     runAnalysis:        false,
     activeFeedback:     '',
+    mistake:            '',
+    feedback:           '',
     repCount:           0,
     hipX: null, hipY: null, kneeX: null, kneeY: null, shoulderW: null,
     stancePassedChecks: {},
@@ -131,6 +139,9 @@ export class SquatFlow {
     this._phase = PHASE.WAITING_FOR_PERSON;
     this._repCount = 0;
     this._activeFeedback = '';
+    this._mistakeText = '';
+    this._announcedValidRep = 0;
+    this._wasReachedFull = false;
     this._stancePassedChecks = {};
     this._currentStanceCheck = null;
     this._stancePassHoldStart = -1;
@@ -144,10 +155,52 @@ export class SquatFlow {
     this._pendingInstructionSince = -1;
     this._lastSeenRep = 0;
     this._bodyNotVisibleSince = -1;
+    /** True when exercise began mid-squat; lock tempo/torso once standing. */
+    this._pendingStanceCalibration = false;
     CFG.squat_max_reps = targetReps;
     primeSetIntro(this._voice, {
       enabled: this._voiceEnabled, setIntro, setNumber, targetReps: this._targetReps, targetSeconds,
     });
+  }
+
+  /** Crouch / descent during setup — soft stance escape hatch. */
+  _isSquattingMovement(landmarks) {
+    if (!landmarks) return false;
+    const upright = evaluateSquatUpright(landmarks);
+    const v = upright.values || {};
+    return v.hipAboveAnkle < SQUAT_UPRIGHT.hip_above_ankle_min
+      || v.torsoH < SQUAT_UPRIGHT.torso_height_min;
+  }
+
+  /**
+   * Leave stance and start counting. If the user is already mid-squat, defer
+   * tempo-gate + torso calibration until they stand tall again.
+   */
+  _beginExercise(landmarks, h, { fromMovement = false } = {}) {
+    this._setStancePassedChecks(STANCE_PASSED_ALL);
+    this._currentStanceCheck = null;
+    this._stancePassHoldStart = -1;
+    this._readyStart = nowSec();
+
+    const crouching = this._isSquattingMovement(landmarks);
+    if (!crouching) {
+      lockTempoGateAtStance(this._sq, landmarks, h);
+      calibrateTorsoFromLandmarks(landmarks);
+      this._pendingStanceCalibration = false;
+    } else {
+      this._pendingStanceCalibration = true;
+    }
+
+    if (!this._doRepOneVoiceSent) {
+      this._doRepOneVoiceSent = true;
+      if (fromMovement) {
+        this._speak(VOICE_MSG.do_rep_one, { key: 'do_rep_one', cooldownMs: 0, immediate: true });
+      } else {
+        this._speakQueued(VOICE_MSG.do_rep_one, { key: 'do_rep_one' });
+      }
+    }
+    this._lastSeenRep = 0;
+    this._advancePhase(PHASE.EXERCISE_ACTIVE);
   }
 
   _speak(text, opts) {
@@ -266,7 +319,11 @@ export class SquatFlow {
       formScore,
       ready: [PHASE.EXERCISE_ACTIVE, PHASE.DONE].includes(fr.phase),
       posture: fr.statusKind === 'ok' ? 'correct' : 'warning',
-      cues: [{ level, text: cueText }],
+      cues: buildCoachCues({
+        status: cueText,
+        statusKind: fr.statusKind,
+        mistakeText: fr.mistake || null,
+      }),
       feedback: fr.activeFeedback || null,
       skeletonColor: fr.boneColor || colors[level] || colors.ok,
       drawGuideBox: false,
@@ -361,164 +418,25 @@ export class SquatFlow {
     }
 
     // ═══════════════════════════════════════════════════════════════════════
-    // PHASE: WAITING_FOR_PERSON — body is in frame, start the feet check
+    // No stance gate — person visible → count + form immediately
     // ═══════════════════════════════════════════════════════════════════════
-    if (visiblePhase === PHASE.WAITING_FOR_PERSON) {
-      this._speak(VOICE_MSG.feet_begin, { key: 'feet_begin', cooldownMs: 0, immediate: true });
-      this._setStancePassedChecks({});
-      this._currentStanceCheck = 'feet';
-      this._enterStanceStep(PHASE.FEET_CHECK, now);
-      return _baseResult(PHASE.FEET_CHECK, {
-        poseDetected: true, landmarks,
-        status: 'Checking your feet…', statusKind: 'info',
-        drawGuideBox: false, boneColor: COLOR_GREEN,
-        stanceData: checkShoulderAnkleWidth(landmarks),
-        currentStanceCheck: 'feet',
+    if (
+      visiblePhase === PHASE.WAITING_FOR_PERSON
+      || visiblePhase === PHASE.FEET_CHECK
+      || visiblePhase === PHASE.UPRIGHT_CHECK
+      || visiblePhase === PHASE.READY_TO_START
+      || this._phase === PHASE.FEET_CHECK
+      || this._phase === PHASE.UPRIGHT_CHECK
+      || this._phase === PHASE.READY_TO_START
+    ) {
+      this._beginExercise(landmarks, h, {
+        fromMovement: this._isSquattingMovement(landmarks),
       });
+      // Fall through to EXERCISE_ACTIVE on the same frame.
     }
 
-    // ═══════════════════════════════════════════════════════════════════════
-    // FEET_CHECK — each stance width must hold, same idea as shoulder press
-    // ═══════════════════════════════════════════════════════════════════════
-    if (visiblePhase === PHASE.FEET_CHECK) {
-      const widthCheck = checkShoulderAnkleWidth(landmarks);
-      const stepReady = this._stanceStepReady(now);
-
-      if (!widthCheck.ok) {
-        this._stancePassHoldStart = -1;
-        const instructionKey = widthCheck.status === 'narrow' ? 'stance_narrow' : 'stance_wide';
-        this._maybeIssueInstruction(instructionKey, widthCheck.feedback, now);
-        return _baseResult(cur, {
-          poseDetected: true, landmarks,
-          status: widthCheck.feedback,
-          statusKind: 'warn',
-          drawGuideBox: false,
-          boneColor: COLOR_AMBER,
-          stanceData: widthCheck,
-          stancePassedChecks: { ...this._stancePassedChecks },
-          currentStanceCheck: 'feet',
-          activeFeedback: widthCheck.feedback,
-        });
-      }
-
-      this._maybeIssueInstruction(null, '', now);
-
-      if (stepReady) {
-        if (this._stancePassHoldStart < 0) this._stancePassHoldStart = now;
-        if (now - this._stancePassHoldStart >= STANCE_PASS_HOLD_SEC) {
-          this._setStancePassedChecks({ feet: true });
-          this._currentStanceCheck = 'upright';
-          this._speakQueued(VOICE_MSG.feet_ok, { key: 'feet_ok' });
-          this._speakQueued(VOICE_MSG.upright_begin, { key: 'upright_begin' });
-          this._enterStanceStep(PHASE.UPRIGHT_CHECK, now);
-          return _baseResult(PHASE.UPRIGHT_CHECK, {
-            poseDetected: true, landmarks,
-            status: 'Feet locked. Stand straight…', statusKind: 'ok',
-            drawGuideBox: false, boneColor: COLOR_GREEN,
-            stanceData: evaluateSquatUpright(landmarks),
-            stancePassedChecks: { feet: true },
-            currentStanceCheck: 'upright',
-            activeFeedback: VOICE_MSG.feet_ok,
-          });
-        }
-      } else {
-        this._stancePassHoldStart = -1;
-      }
-
-      return _baseResult(cur, {
-        poseDetected: true, landmarks,
-        status: stepReady ? 'Feet look good — hold still…' : 'Checking your feet…',
-        statusKind: 'ok',
-        drawGuideBox: false,
-        boneColor: COLOR_GREEN,
-        stanceData: widthCheck,
-        stancePassedChecks: { ...this._stancePassedChecks },
-        currentStanceCheck: 'feet',
-      });
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // UPRIGHT_CHECK — tall, level, not already in a squat
-    // ═══════════════════════════════════════════════════════════════════════
-    if (visiblePhase === PHASE.UPRIGHT_CHECK) {
-      const upright = evaluateSquatUpright(landmarks);
-      const stepReady = this._stanceStepReady(now);
-
-      if (!upright.ok) {
-        this._stancePassHoldStart = -1;
-        const instructionKey = upright.key || 'not_upright';
-        this._maybeIssueInstruction(instructionKey, VOICE_MSG[instructionKey] || upright.feedback, now);
-        return _baseResult(cur, {
-          poseDetected: true, landmarks,
-          status: upright.feedback,
-          statusKind: 'warn',
-          drawGuideBox: false,
-          boneColor: COLOR_AMBER,
-          stanceData: upright,
-          stancePassedChecks: { feet: true },
-          currentStanceCheck: 'upright',
-          activeFeedback: upright.feedback,
-        });
-      }
-
-      this._maybeIssueInstruction(null, '', now);
-
-      if (stepReady) {
-        if (this._stancePassHoldStart < 0) this._stancePassHoldStart = now;
-        if (now - this._stancePassHoldStart >= STANCE_PASS_HOLD_SEC) {
-          this._stancePassHoldStart = -1;
-          this._setStancePassedChecks(STANCE_PASSED_ALL);
-          this._doRepOneVoiceSent = false;
-          this._readyStart = now;
-          this._currentStanceCheck = null;
-          this._speakQueued(VOICE_MSG.upright_ok, { key: 'upright_ok' });
-          this._advancePhase(PHASE.READY_TO_START);
-          return _baseResult(PHASE.READY_TO_START, {
-            poseDetected: true, landmarks,
-            status: VOICE_MSG.upright_ok, statusKind: 'ok',
-            drawGuideBox: false, boneColor: COLOR_GREEN,
-            stanceData: upright,
-            stancePassedChecks: { ...STANCE_PASSED_ALL },
-            activeFeedback: VOICE_MSG.upright_ok,
-          });
-        }
-      } else {
-        this._stancePassHoldStart = -1;
-      }
-
-      return _baseResult(cur, {
-        poseDetected: true, landmarks,
-        status: stepReady ? 'Standing straight — hold…' : 'Checking that you are standing straight…',
-        statusKind: 'ok',
-        drawGuideBox: false,
-        boneColor: COLOR_GREEN,
-        stanceData: upright,
-        stancePassedChecks: { feet: true, upright: false },
-        currentStanceCheck: 'upright',
-      });
-    }
-
-    // Exercise-phase form checks (unchanged) — not used during stance setup
+    // Exercise-phase form checks (used while counting)
     const checks = runAllStanceChecks(landmarks);
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // READY_TO_START — speak start cues + "do rep one"
-    // ═══════════════════════════════════════════════════════════════════════
-    if (visiblePhase === PHASE.READY_TO_START) {
-      // Stance is already locked. Do not re-check feet or posture.
-      // Start the exercise on this frame.
-      if (!this._doRepOneVoiceSent) {
-        this._doRepOneVoiceSent = true;
-        console.log('[Flow] Queuing "Do rep one"');
-        this._speakQueued(VOICE_MSG.do_rep_one, { key: 'do_rep_one' });
-      }
-
-      lockTempoGateAtStance(sq, landmarks, h);
-      calibrateTorsoFromLandmarks(landmarks);
-      this._lastSeenRep = 0;
-      this._advancePhase(PHASE.EXERCISE_ACTIVE);
-      // fall through to EXERCISE_ACTIVE on the same frame
-    }
 
     // ═══════════════════════════════════════════════════════════════════════
     // EXERCISE_ACTIVE — squat tracking + 4 feedback types
@@ -539,11 +457,19 @@ export class SquatFlow {
       const kneeY  = (lk.y + rk.y) * 0.5;
       const footY  = Math.max(la.y, ra.y);
       const sw     = Math.max(Math.abs(ls.x - rs.x), 0.001);
+
+      // Mid-squat bypass: lock tempo/torso once the user is standing tall again.
+      if (this._pendingStanceCalibration && !this._isSquattingMovement(landmarks)) {
+        lockTempoGateAtStance(sq, landmarks, h);
+        calibrateTorsoFromLandmarks(landmarks);
+        this._pendingStanceCalibration = false;
+      }
       const leftGap  = lk.y - lh.y;
       const rightGap = rk.y - rh.y;
 
       const prevCount = sq.count;
       const wasInSquat = this._wasInSquat;
+      const wasReachedFull = this._wasReachedFull;
 
       sq.update(hipY, kneeY, footY, sw, leftGap, rightGap);
       sq.observeRepFormCues(checks.allCues);
@@ -559,6 +485,7 @@ export class SquatFlow {
           torsoMon.onRepStart();
           shoulderMon.onRepStart();
           this._mistakeGate.startRep();
+          this._wasReachedFull = false;
         }
         kneeMon.updateFrame(landmarks);
         torsoMon.updateFrame(landmarks);
@@ -567,16 +494,36 @@ export class SquatFlow {
         kneeMon.onRepCancelled();
         torsoMon.onRepCancelled();
         shoulderMon.onRepCancelled();
+        this._wasReachedFull = false;
       }
       this._wasInSquat = sq._inSquat;
+
+      // Mid-rep: once depth is valid (past partial), announce "Rep N" while
+      // they stand back up — same pattern as lateral raise peak announce.
+      if (sq._inSquat && sq.reachedFull && !wasReachedFull) {
+        this._wasReachedFull = true;
+        const n = sq.count + 1;
+        if (n > this._announcedValidRep) {
+          this._announcedValidRep = n;
+          announceRepNow((text, opts) => this._speak(text, opts), n, `squat_rep_${n}`);
+        }
+      } else if (sq.reachedFull) {
+        this._wasReachedFull = true;
+      }
 
       // ── Rep completed ──────────────────────────────────────────────
       if (sq.count > prevCount) {
         const n = sq.count;
         this._repCount = n;
         this._lastSeenRep = n;
+        this._wasReachedFull = false;
 
-        // All end-of-rep voice lines are queued so feedback finishes before "Do rep N".
+        // Fallback announce if they somehow finished without a full-depth tick.
+        if (n > this._announcedValidRep) {
+          this._announcedValidRep = n;
+          announceRepNow((text, opts) => this._speak(text, opts), n, `squat_rep_${n}`);
+        }
+
         const lastRep = sq.repMetrics[sq.repMetrics.length - 1];
         const speedKey    = getRepSpeedWarningKey(sq);
         const kneeMsg     = kneeMon.consumeEndOfRepFeedback();
@@ -589,10 +536,23 @@ export class SquatFlow {
           lastRep?.too_deep && VOICE_MSG.too_deep,
           ...warnings.map((w) => w.text),
         ]));
-        if (tooEarly && repeated.has(VOICE_MSG.too_early)) {
-          console.log(`[Flow] Rep ${n} was partial → "standing up too early"`);
-          this._speakQueued(VOICE_MSG.too_early, { key: 'too_early' });
-          this._activeFeedback = (VOICE_MSG.too_early);
+
+        // Mistake coaching starts only after completed rep 1 (from next rep).
+        if (mistakesCoachingAllowed(n - 1)) {
+          if (tooEarly && repeated.has(VOICE_MSG.too_early)) {
+            console.log(`[Flow] Rep ${n} was partial → "standing up too early"`);
+            this._speak(VOICE_MSG.too_early, { key: 'too_early', cooldownMs: VOICE_CD_MS });
+            this._activeFeedback = VOICE_MSG.too_early;
+            this._mistakeText = VOICE_MSG.too_early;
+          } else {
+            const warning = warnings.find((w) => repeated.has(w.text));
+            if (warning) {
+              console.log(`[Flow] Rep ${n} warning (${warning.kind}) → "${warning.text}"`);
+              this._speak(warning.text, { key: warning.key, cooldownMs: VOICE_CD_MS });
+              this._activeFeedback = warning.text;
+              this._mistakeText = warning.text;
+            }
+          }
         }
 
         // Check target reps
@@ -608,29 +568,19 @@ export class SquatFlow {
             status: 'Exercise complete!', statusKind: 'ok',
             drawGuideBox: false, boneColor: COLOR_GREEN,
             squatTracker: sq, runAnalysis: false,
-            activeFeedback: 'Well done!', repCount: n,
+            activeFeedback: 'Well done!', mistake: '', feedback: 'Well done!',
+            repCount: n,
             hipX, hipY, kneeX, kneeY, shoulderW: sw,
             stanceData: checks,
             stancePassedChecks: { ...STANCE_PASSED_ALL },
           });
         }
-
-        // Per-rep posture voice: speed → knee → torso → shoulder (exactly one).
-        const warning = warnings.find((w) => repeated.has(w.text));
-        if (warning) {
-          console.log(`[Flow] Rep ${n} warning (${warning.kind}) → "${warning.text}"`);
-          this._speakQueued(warning.text, { key: warning.key });
-          this._activeFeedback = (warning.text);
-        }
-
-        // Prompt next rep only after any feedback above has finished playing.
-        const nextRep = n + 1;
-        this._speakQueued(`Do rep ${nextRep}.`, { key: `do_rep_${nextRep}` });
       }
 
       // ── Priority-based real-time feedback (one at a time) ──────────
       let feedbackText = '';
       let feedbackKey  = '';
+      const coachOk = mistakesCoachingAllowed(sq.count);
 
       // P0 — Depth calibration (must stand tall before reps count)
       if (!sq.isCalibrated && !sq._inSquat) {
@@ -639,13 +589,13 @@ export class SquatFlow {
         this._activeFeedback = feedbackText;
         this._speak(VOICE_MSG.calibrate, { key: feedbackKey, cooldownMs: VOICE_CD_MS });
       }
-      // P1 — Excessive depth (live)
-      else if (sq.tooDeep && this._mistakeGate.claim(VOICE_MSG.too_deep)) {
+      // P1 — Excessive depth (live) — only after first completed rep
+      else if (coachOk && sq.tooDeep && this._mistakeGate.claim(VOICE_MSG.too_deep)) {
         feedbackText = VOICE_MSG.too_deep;
         feedbackKey  = 'too_deep';
       }
       // P2 — Speed warnings (live + per-rep)
-      else {
+      else if (coachOk) {
         const sw2 = sq.activeSpeedWarning;
         if (sw2) {
           // Map any "fast" → too_fast, any "slow" → too_slow
@@ -664,11 +614,14 @@ export class SquatFlow {
       }
 
       // Speed/deep cues update UI live; voice for speed/knee/torso is per-rep only.
-      if (feedbackText) {
-        this._activeFeedback = (feedbackText);
+      if (feedbackText && feedbackKey !== 'calibrate') {
+        this._activeFeedback = feedbackText;
+        this._mistakeText = gatedMistakeText(sq.count, feedbackText) || this._mistakeText;
         if (feedbackKey === 'too_deep') {
           this._speak(feedbackText, { key: feedbackKey, cooldownMs: VOICE_CD_MS });
         }
+      } else if (!feedbackText && !coachOk) {
+        this._mistakeText = '';
       }
 
       // Bone color
@@ -677,15 +630,18 @@ export class SquatFlow {
       else if (sq._inSquat && checks.allCues.length > 0) boneColor = COLOR_AMBER;
 
       const working = !!sq._inSquat;
+      const mistake = gatedMistakeText(sq.count, this._mistakeText) || '';
       return _baseResult(PHASE.EXERCISE_ACTIVE, {
         poseDetected: true, landmarks,
         status: feedbackText || (working ? 'Exercising' : (sq.isCalibrated ? 'Not exercising' : `Stand tall to calibrate (${sq.calibrationPct}%)`)),
-        statusKind: feedbackText ? 'warn' : 'ok',
+        statusKind: feedbackText && feedbackKey !== 'calibrate' ? 'warn' : 'ok',
         activity: working ? 'exercising' : 'not_exercising',
         drawGuideBox: false, boneColor,
         stanceData: checks,
         squatTracker: sq, runAnalysis: true,
         activeFeedback: this._activeFeedback,
+        mistake,
+        feedback: this._activeFeedback,
         repCount: sq.count,
         hipX, hipY, kneeX, kneeY, shoulderW: sw,
         stancePassedChecks: { ...STANCE_PASSED_ALL },
@@ -718,6 +674,7 @@ export class SquatFlow {
     this._shoulderMon = new ShoulderLevelRepMonitor();
     this._mistakeGate.reset();
     this._wasInSquat   = false;
+    this._wasReachedFull = false;
     // Clear torso calibration so the next session re-captures standing height.
     resetTorsoCalibration();
     this._phase = PHASE.WAITING_FOR_PERSON;
@@ -734,9 +691,12 @@ export class SquatFlow {
     this._pendingInstructionSince = -1;
     this._lastSeenRep       = 0;
     this._bodyNotVisibleSince = -1;
+    this._pendingStanceCalibration = false;
 
     this._repCount = 0;
     this._activeFeedback = '';
+    this._mistakeText = '';
+    this._announcedValidRep = 0;
     this._setStancePassedChecks({});
     this._currentStanceCheck = (null);
     CFG.squat_max_reps = this._targetReps;

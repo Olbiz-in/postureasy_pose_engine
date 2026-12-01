@@ -21,6 +21,7 @@ import { nowSec } from '../../core/landmarks.js';
 import { createScoreAverager } from '../../core/repScoring.js';
 import { LandmarkSmoother } from '../common/landmarkSmoother.js';
 import { RepeatMistakeGate } from '../common/repeatMistakeGate.js';
+import { announceRepNow, mistakesCoachingAllowed } from '../common/liveCoaching.js';
 import { clamp, firstByPriority } from '../common/math.js';
 import {
   LGR_CFG, LGR_FEEDBACK, LGR_VOICE_MSG, LGR_TRACKED_LANDMARKS,
@@ -97,6 +98,7 @@ export class LegRaiseFlow {
     this._feedback = '';
     this._feedbackUntil = -1;
     this._lastNow = -1;
+    this._announcedValidRep = 0;
   }
 
   // ── Voice ────────────────────────────────────────────────────────────────
@@ -150,6 +152,7 @@ export class LegRaiseFlow {
   }
 
   _setMistake(key, now, holdSec) {
+    if (!mistakesCoachingAllowed(this._rep.count)) return;
     const text = LGR_FEEDBACK[key];
     if (!text) return;
     this._mistake = text;
@@ -242,71 +245,37 @@ export class LegRaiseFlow {
 
   // ── SETUP ────────────────────────────────────────────────────────────────
   _tickSetup(g, now, frame, profile) {
-    if (!this._setupBeginSent) {
-      this._setupBeginSent = true;
-      this._speak(LGR_VOICE_MSG.setup_begin, { key: 'lgr_setup_begin', cooldownMs: 0, immediate: true });
-    }
-
-    const fail = (key, kind, extra = {}) => {
-      this._passSince = -1;
-      this._setupProfile = null;
-      this._samples = [];
-      this._maybeInstruction(key, now);
-      return this._result(g, now, {
-        status: LGR_FEEDBACK[key], statusKind: kind,
-        boneColor: kind === 'fail' ? LGR_COLOR_GREY : LGR_COLOR_AMBER,
-        feedback: LGR_FEEDBACK[key], ...extra,
-      });
-    };
-
     if (!g) {
-      return fail('lgr_body_not_visible', 'fail', {
+      this._maybeInstruction('lgr_body_not_visible', now);
+      return this._result(g, now, {
+        status: LGR_FEEDBACK.lgr_body_not_visible, statusKind: 'fail',
+        boneColor: LGR_COLOR_GREY,
+        feedback: LGR_FEEDBACK.lgr_body_not_visible,
         stanceResult: { ok: false, cueKeys: ['lgr_body_not_visible'], checks: { visible: false } },
       });
     }
 
-    const st = evaluateSetup(g);
-    if (!st.ok) {
-      const key = firstByPriority(st.cueKeys, LGR_SETUP_PRIORITY);
-      return fail(key, 'warn', { stanceResult: { ...st, primaryKey: key } });
-    }
-
-    this._maybeInstruction(null, now);
-    if (this._passSince < 0) {
-      this._passSince = now;
-      this._setupProfile = profile; // lock the camera-facing side for this attempt
-    }
-    this._samples.push(calibrationSample(g));
-    if (this._samples.length > LGR_CFG.calib_max_samples) this._samples.shift();
-
-    // Calibration needs a still person; restart the window on movement.
-    if (sampleStillness(this._samples) > LGR_CFG.calib_still_max_deg) {
-      this._samples = [calibrationSample(g)];
-      this._passSince = now;
-    }
-
-    const holdPct = clamp((now - this._passSince) / LGR_CFG.calib_hold_sec, 0, 1);
-    if (holdPct >= 1 && this._samples.length >= LGR_CFG.calib_min_samples) {
-      this._calib = makeCalibration(this._samples, profile);
-      this._samples = [];
-      this._phase = LGR_PHASE.READY;
-      this._readyStart = now;
-      this._speakQueued(LGR_VOICE_MSG.lgr_ready, { key: 'lgr_ready' });
-      this._setFeedback(LGR_FEEDBACK.lgr_ready, now, 3);
-      return this._result(g, now, {
-        status: LGR_FEEDBACK.lgr_ready, statusKind: 'ok', stanceResult: st, stanceHoldPct: 1,
-        feedback: LGR_FEEDBACK.lgr_ready,
-      });
-    }
-
-    return this._result(g, now, {
-      status: 'Position looks good — hold still…', statusKind: 'ok',
-      stanceResult: st, stanceHoldPct: holdPct,
-    });
+    // No stance gate — body visible → provisional calib + count immediately.
+    this._setupBeginSent = true;
+    this._setupProfile = profile;
+    this._samples = [calibrationSample(g)];
+    this._calib = makeCalibration(this._samples, profile);
+    this._samples = [];
+    this._phase = LGR_PHASE.ACTIVE;
+    this._rep.rearm();
+    this._cueOnset.clear();
+    this._mistakeGate.reset();
+    return this._tickActive(g, now);
   }
 
   // ── READY ────────────────────────────────────────────────────────────────
   _tickReady(g, now) {
+    // Legacy ready — jump straight into counting.
+    this._phase = LGR_PHASE.ACTIVE;
+    this._rep.rearm();
+    this._cueOnset.clear();
+    return this._tickActive(g, now);
+
     const elapsed = now - this._readyStart;
     const voiceBusy = this._voiceEnabled && this._voice.isBusy();
     if (elapsed >= LGR_CFG.ready_sec && (!voiceBusy || elapsed >= LGR_CFG.ready_sec + 5)) {
@@ -350,12 +319,22 @@ export class LegRaiseFlow {
     }
 
     const res = rep.step({ theta: g.theta, kneeAngle: g.kneeAngle, tiltDelta: g.tiltDelta }, now);
+    if (res.peakCounted) {
+      announceRepNow(
+        (text, opts) => this._speak(text, opts),
+        res.peakCounted.index,
+        `lgr_rep_${res.peakCounted.index}`,
+      );
+      this._announcedValidRep = res.peakCounted.index;
+    }
     const out = this._afterStep(res, now);
 
     // Live indicators: text + voice + red skeleton ONLY for mistakes the
     // previous completed rep also had. A first occurrence stays invisible.
+    // Soft rule: also wait until at least one rep has fully finished.
+    const coachOk = mistakesCoachingAllowed(rep.count);
     const sustained = this._sustained(rep.inProgress ? res.liveKeys : [], now);
-    const shown = this._mistakeGate.filter(sustained);
+    const shown = coachOk ? this._mistakeGate.filter(sustained) : [];
     const primary = firstByPriority(shown, LGR_ISSUE_PRIORITY);
     if (primary) {
       this._setFeedback(LGR_FEEDBACK[primary], now, 1.0);
@@ -406,9 +385,18 @@ export class LegRaiseFlow {
       // Only mistakes the previous rep also had survive.
       const repeated = this._mistakeGate.endRep(a.issues);
       const primary = firstByPriority(repeated, LGR_ISSUE_PRIORITY);
+      const coachOk = mistakesCoachingAllowed(Math.max(0, a.index - 1));
 
-      this._speak(`Rep ${a.index}`, { key: `lgr_rep_${a.index}`, cooldownMs: 0, immediate: true });
-      if (primary) {
+      // Prefer mid-peak announce; fallback if the peak tick was missed.
+      if (!(this._announcedValidRep >= a.index)) {
+        announceRepNow(
+          (text, opts) => this._speak(text, opts),
+          a.index,
+          `lgr_rep_${a.index}`,
+        );
+        this._announcedValidRep = a.index;
+      }
+      if (coachOk && primary) {
         out.shownKey = primary;
         this._setFeedback(LGR_FEEDBACK[primary], now);
         this._setMistake(primary, now, REP_MISTAKE_HOLD_SEC);
@@ -417,8 +405,8 @@ export class LegRaiseFlow {
         this._setFeedback('Good rep!', now);
       }
       // Only the single highest-priority confirmed mistake is shown or spoken per rep.
-      a.confirmedIssues = repeated;
-      a.warning = primary;
+      a.confirmedIssues = coachOk ? repeated : [];
+      a.warning = coachOk ? primary : null;
       this._spokenThisRep.clear();
     }
     if (res.started) {

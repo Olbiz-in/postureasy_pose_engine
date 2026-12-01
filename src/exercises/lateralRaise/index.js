@@ -10,12 +10,16 @@ import { formatTrackingResult } from '../../core/trackingSettings';
 import { LateralRaiseFlow, LR_PHASE, LR_ACTIVITY } from './LateralRaiseFlow';
 import { LR_FEEDBACK } from './config';
 import { drawLateralRaiseOverlay } from './draw';
+import { buildCoachCues } from '../common/liveCoaching.js';
 
 function toTrackerState(flow, fr) {
   const summary = fr.phase === LR_PHASE.COMPLETE ? flow.finish() : flow.summary();
-  const level = fr.statusKind === 'fail' || fr.statusKind === 'warn' ? 'warn' : 'ok';
   const setupPhase = fr.phase === LR_PHASE.SETUP_STANCE;
-  const cues = [{ level, text: fr.feedback || fr.status || 'Tracking…' }];
+  const cues = buildCoachCues({
+    status: fr.feedback || fr.status || 'Tracking…',
+    statusKind: fr.statusKind,
+    mistakeText: fr.mistake || null,
+  });
   if (fr.phase === LR_PHASE.ACTIVE && fr.activity !== LR_ACTIVITY.EXERCISING) {
     cues.push({ level: 'info', text: 'Not doing exercise' });
   }

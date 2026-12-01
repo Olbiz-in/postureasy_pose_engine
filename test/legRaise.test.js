@@ -62,13 +62,12 @@ describe('registry', async () => {
 });
 
 describe('setup', () => {
-  test('refuses to calibrate while the legs are raised, then passes once they rest', () => {
+  test('skips stance and starts counting as soon as the body is visible', () => {
     const flow = new LegRaiseFlow({ voice: true });
     const d = new Driver(flow);
-    for (let i = 0; i < 3 * FPS; i += 1) d.tick(makePose({ theta: 80 }));
-    assert.equal(flow.phase, LGR_PHASE.SETUP);
-    assert.equal(d.last.stanceResult.primaryKey, 'lgr_legs_not_down');
-    assert.equal(d.calibrate(), LGR_PHASE.ACTIVE);
+    d.tick(makePose({ theta: 80 }));
+    assert.equal(flow.phase, LGR_PHASE.ACTIVE);
+    assert.ok(flow.calibration);
   });
 });
 

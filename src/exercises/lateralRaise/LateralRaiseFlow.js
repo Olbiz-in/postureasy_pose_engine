@@ -23,6 +23,13 @@ import {
 } from './config.js';
 import { LandmarkSmoother } from '../common/landmarkSmoother.js';
 import { RepeatMistakeGate } from '../common/repeatMistakeGate.js';
+import { mistakesCoachingAllowed } from '../common/liveCoaching.js';
+import {
+  adaptRaiseHangRest,
+  clampRaiseRestSample,
+  newBilateralHangPeak,
+  provisionalRaiseRest,
+} from '../common/hangRestCalib.js';
 import { firstByPriority, median, clamp, fmt } from '../common/math.js';
 import { buildGeometry, evaluateStance, facingRatio, armLift } from './poseChecks.js';
 import {
@@ -103,6 +110,7 @@ export class LateralRaiseFlow {
     this._lastMoveAt = -Infinity;
     this._notExSince = -1;
     this._lostSince = -1;
+    this._hangPeak = newBilateralHangPeak();
 
     this._activeSec = 0;
     this._sessionSec = 0;
@@ -191,10 +199,41 @@ export class LateralRaiseFlow {
 
   /** Form mistakes are overlay-only for lateral raise — never voiced. */
   _setMistake(key, now, holdSec) {
+    // Soft rule: no mistake overlay until at least one rep has fully finished.
+    if (!mistakesCoachingAllowed(this._rep.attempts.length)) return;
     const text = LR_FEEDBACK[key];
     if (!text) return;
     this._mistake = text;
     this._mistakeUntil = now + holdSec;
+  }
+
+  /** Soft stance escape: elbows clearly leaving the hang → start counting now. */
+  _movementStarted(g) {
+    if (!g?.left?.ok || !g?.right?.ok) return false;
+    const start = LR_CFG.rest_elbow_default * (1 - LR_CFG.lift_start);
+    return g.left.elbowDy < start && g.right.elbowDy < start;
+  }
+
+  _enterActiveFromMovement(g, now) {
+    if (this._calibSamples.length >= 3) this._calibrate();
+    else {
+      this._calib = {
+        sw: g.sw,
+        torso: g.torsoDist,
+        tilt0: (g.ls.y - g.rs.y) / g.sw,
+        ...provisionalRaiseRest(g, LR_CFG),
+      };
+      this._calibSamples = [];
+    }
+    this._hangPeak = newBilateralHangPeak();
+    adaptRaiseHangRest(this._calib, this._hangPeak, g);
+    this._rep.startSet(this._currentSet);
+    this._mistakeGate.reset();
+    this._phase = LR_PHASE.ACTIVE;
+    this._lastMoveAt = now;
+    this._notExSince = -1;
+    this._activityReason = 'lr_rep_in_progress';
+    this._stancePassSince = -1;
   }
 
   _setFeedback(text, now, holdSec = FEEDBACK_HOLD_SEC) {
@@ -471,11 +510,6 @@ export class LateralRaiseFlow {
 
   // ── SETUP_STANCE ─────────────────────────────────────────────────────────
   _tickSetup(g, now) {
-    if (!this._setupBeginSent) {
-      this._setupBeginSent = true;
-      this._speak(LR_VOICE_MSG.setup_begin, { key: 'lr_setup_begin', cooldownMs: 0, immediate: true });
-    }
-
     if (!g) {
       this._stancePassSince = -1;
       this._calibSamples = [];
@@ -486,6 +520,11 @@ export class LateralRaiseFlow {
         stanceResult: { ok: false, cueKeys: ['lr_no_person'], checks: {} },
       });
     }
+
+    // No stance gate — person visible → count immediately.
+    this._setupBeginSent = true;
+    this._enterActiveFromMovement(g, now);
+    return this._tickActive(g, now, 0, false);
 
     const st = evaluateStance(g);
 
@@ -540,18 +579,26 @@ export class LateralRaiseFlow {
   _calibrate() {
     const s = this._calibSamples;
     const m = (k) => median(s.map((x) => x[k]));
+    const L = clampRaiseRestSample(m('eL'), m('wL'));
+    const R = clampRaiseRestSample(m('eR'), m('wR'));
     this._calib = {
       sw: m('sw'),
       torso: m('torso'),
       tilt0: m('tilt'),
-      restElbow: { left: clamp(m('eL'), 0.5, 1.6), right: clamp(m('eR'), 0.5, 1.6) },
-      restWrist: { left: clamp(m('wL'), 1.0, 2.6), right: clamp(m('wR'), 1.0, 2.6) },
+      restElbow: { left: L.elbow, right: R.elbow },
+      restWrist: { left: L.wrist, right: R.wrist },
     };
     this._calibSamples = [];
+    this._hangPeak = newBilateralHangPeak();
   }
 
   // ── READY ────────────────────────────────────────────────────────────────
   _tickReady(g, now) {
+    // No settle gate — start counting immediately.
+    if (g) {
+      this._enterActiveFromMovement(g, now);
+      return this._tickActive(g, now, 0, false);
+    }
     const elapsed = now - this._readyStart;
     if (elapsed >= LR_CFG.ready_min_sec && (!this._voiceBusy() || elapsed >= LR_CFG.ready_max_sec)) {
       this._rep.startSet(this._currentSet);
@@ -623,6 +670,7 @@ export class LateralRaiseFlow {
       });
     }
 
+    adaptRaiseHangRest(this._calib, this._hangPeak, g);
     const res = rep.update(g, this._calib, now);
     if (rep.inProgress || res.peakCounted) this._lastMoveAt = now;
     this._mistakeGate.track(rep.inProgress);
@@ -635,7 +683,8 @@ export class LateralRaiseFlow {
     if (res.peakCounted) this._announceRepCount(res.peakCounted);
 
     const sustained = rep.inProgress ? this._sustained(res.liveKeys, now) : this._sustained([], now);
-    const shownLive = this._mistakeGate.filter(sustained);
+    const coachOk = mistakesCoachingAllowed(rep.attempts.length);
+    const shownLive = coachOk ? this._mistakeGate.filter(sustained) : [];
     const primaryLive = shownLive[0] || null;
     if (primaryLive) {
       this._setFeedback(LR_FEEDBACK[primaryLive], now, 1.0);
@@ -687,6 +736,8 @@ export class LateralRaiseFlow {
     const rep = this._rep;
     const issue = this._mistakeGate.endRep(a.issues)[0] || null;
     const setDone = this._targetReps > 0 && rep.setCount >= this._targetReps;
+    // attempts already includes this one — coach mistakes only from rep 2 onward.
+    const coachOk = mistakesCoachingAllowed(Math.max(0, rep.attempts.length - 1));
 
     // Rep count was already spoken at the peak — only a cue/praise here.
     this._speakPostRepCue(a);
@@ -694,9 +745,9 @@ export class LateralRaiseFlow {
     const setPart = this._targetSets > 0 ? `Set ${this._currentSet} of ${this._targetSets}, ` : '';
     const repPart = this._targetReps > 0 ? `Rep ${a.repInSet} of ${this._targetReps}` : `Rep ${a.repInSet}`;
     this._setBanner(`${setPart}${repPart}${a.clean ? ' ✓' : ''}`, now, 2.0);
-    if (issue) this._setFeedback(LR_FEEDBACK[issue], now);
+    if (coachOk && issue) this._setFeedback(LR_FEEDBACK[issue], now);
     else if (!a.issues.length) this._setFeedback('Good rep!', now);
-    if (issue) this._setMistake(issue, now, REP_MISTAKE_HOLD_SEC);
+    if (coachOk && issue) this._setMistake(issue, now, REP_MISTAKE_HOLD_SEC);
     this._logRepMistakes(a);
     return setDone;
   }

@@ -10,6 +10,7 @@ import {
   drawSquatRepOverlay,
   drawTempoGateOverlay,
 } from '../squat/draw';
+import { drawFeedback } from '../common/hud.js';
 
 function createSideSquatTracker(options = {}) {
   const flow = new SquatSideFlow(options);
@@ -82,6 +83,16 @@ function createSideSquatTracker(options = {}) {
         );
         drawTempoGateOverlay(ctx, lastFr.squatTracker, frame.width, frame.height, !!lastFr.tempoMistakeShown);
       }
+
+      const mirrored = frame.mirrored === true;
+      drawFeedback(ctx, {
+        mistake: lastFr.mistake || '',
+        feedback: lastFr.feedback || lastFr.activeFeedback || '',
+        status: lastFr.status || '',
+        statusKind: lastFr.statusKind,
+        banner: lastFr.banner || '',
+        sustainedCues: lastFr.mistake ? [lastFr.mistake] : [],
+      }, frame.width, frame.height, mirrored);
     },
   };
 }

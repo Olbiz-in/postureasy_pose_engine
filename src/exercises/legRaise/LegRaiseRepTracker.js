@@ -70,6 +70,7 @@ export class LegRaiseRepTracker {
       hipSec: 0,
       maxTiltDelta: 0,
       minKnee: 180,
+      peakAnnounced: false,
     };
   }
 
@@ -91,7 +92,7 @@ export class LegRaiseRepTracker {
    * @returns {{ started: boolean, counted: object|null, incomplete: object|null, liveKeys: string[] }}
    */
   step(m, now) {
-    const out = { started: false, counted: null, incomplete: null, liveKeys: [] };
+    const out = { started: false, counted: null, incomplete: null, peakCounted: null, liveKeys: [] };
     const dt = this._lastNow < 0 ? 0 : Math.min(0.2, Math.max(0, now - this._lastNow));
     this._lastNow = now;
     const C = LGR_CFG;
@@ -149,6 +150,11 @@ export class LegRaiseRepTracker {
         c.valleyAt = now;
         this._anchor = th;
         this._anchorAt = now;
+        // Valid peak crossed → caller can announce "Rep N" mid-cycle.
+        if (c.peak >= C.count_min_deg && !c.peakAnnounced) {
+          c.peakAnnounced = true;
+          out.peakCounted = { index: this.count + 1, peakDeg: Math.round(c.peak) };
+        }
       }
       return out;
     }

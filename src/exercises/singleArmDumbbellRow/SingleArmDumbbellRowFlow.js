@@ -40,6 +40,8 @@ import {
 } from './config.js';
 import { LandmarkSmoother } from '../common/landmarkSmoother.js';
 import { RepeatMistakeGate } from '../common/repeatMistakeGate.js';
+import { mistakesCoachingAllowed } from '../common/liveCoaching.js';
+import { adaptRowHangRest, newRowHangPeak, ROW_REST } from '../common/hangRestCalib.js';
 import { firstByPriority, median, clamp, clamp01, fmt } from '../common/math.js';
 import {
   buildRowGeometry, evaluateRowSetup, sideScores, viewConfidence, isBentOver, isSideOn, rowProgress,
@@ -146,6 +148,7 @@ export class SingleArmDumbbellRowFlow {
     this._final = null;
     this._frameNo = 0;
     this._debugHeaderSent = false;
+    this._hangPeak = newRowHangPeak();
   }
 
   // ── Voice / text helpers ─────────────────────────────────────────────────
@@ -206,10 +209,60 @@ export class SingleArmDumbbellRowFlow {
   }
 
   _setMistake(key, now, holdSec) {
+    if (!mistakesCoachingAllowed(this._rep.attempts.length)) return;
     const text = SR_FEEDBACK[key];
     if (!text) return;
     this._mistake = text;
     this._mistakeUntil = now + holdSec;
+  }
+
+  /** Soft stance escape: working arm already pulling → count immediately. */
+  _movementStarted(g) {
+    const p = rowProgress(g?.arm, this._calib);
+    return p != null && p >= (SR_CFG.lift_start ?? 0.25);
+  }
+
+  _enterActiveFromMovement(g, now) {
+    if (this._calibSamples.length >= 3) this._calibrate();
+    else if (!this._calib) {
+      const a = g.arm;
+      const depth = a?.depth;
+      const wristDepth = a?.wristOk ? a.wristDepth : null;
+      this._calib = {
+        side: this._side,
+        torso: g.T,
+        elev0: g.elev,
+        restDepth: clamp(
+          depth != null && depth >= ROW_REST.depth.seedMin ? depth : (SR_CFG.rest_depth_default ?? 0.7),
+          ROW_REST.depth.min,
+          ROW_REST.depth.max,
+        ),
+        restWristDepth: clamp(
+          wristDepth != null && wristDepth >= ROW_REST.wristDepth.seedMin
+            ? wristDepth
+            : (SR_CFG.rest_wrist_depth_default ?? 1.2),
+          ROW_REST.wristDepth.min,
+          ROW_REST.wristDepth.max,
+        ),
+        restBack: clamp(a?.back ?? 0, -0.4, 0.4),
+        sep0: g.sep ?? null,
+      };
+      this._calibBySide[this._side] = this._calib;
+      this._calibSamples = [];
+    }
+    this._hangPeak = newRowHangPeak();
+    adaptRowHangRest(this._calib, this._hangPeak, g);
+    if (!this._setStarted) {
+      this._setStarted = true;
+      this._rep.startSet(this._currentSet);
+      this._mistakeGate.reset();
+    }
+    this._phase = SR_PHASE.ACTIVE;
+    this._lastMoveAt = now;
+    this._notExSince = -1;
+    this._invalidStartSince = -1;
+    this._activityReason = 'sr_rep_in_progress';
+    this._stancePassSince = -1;
   }
 
   _setFeedback(text, now, holdSec = FEEDBACK_HOLD_SEC) {
@@ -365,6 +418,7 @@ export class SingleArmDumbbellRowFlow {
     this._stancePassSince = -1;
     this._calibSamples = [];
     this._calib = this._calibBySide[side] || null;
+    this._hangPeak = newRowHangPeak();
     this._setBanner(`${SIDE_LABEL[side]} arm`, now, 2.0);
 
     const counting = this._phase === SR_PHASE.READY || this._phase === SR_PHASE.ACTIVE;
@@ -415,11 +469,6 @@ export class SingleArmDumbbellRowFlow {
 
   // ── SETUP_STANCE ─────────────────────────────────────────────────────────
   _tickSetup(g, now) {
-    if (!this._setupBeginSent) {
-      this._setupBeginSent = true;
-      this._speak(SR_VOICE_MSG.setup_begin, { key: 'sr_setup_begin', cooldownMs: 0, immediate: true });
-    }
-
     if (!g) {
       this._stancePassSince = -1;
       this._calibSamples = [];
@@ -430,6 +479,11 @@ export class SingleArmDumbbellRowFlow {
         stanceResult: { ok: false, cueKeys: ['sr_no_person'], checks: {} },
       });
     }
+
+    // No stance gate — person visible → count immediately.
+    this._setupBeginSent = true;
+    this._enterActiveFromMovement(g, now);
+    return this._tickActive(g, now, 0, false);
 
     const st = evaluateRowSetup(g, this._confidence);
 
@@ -490,8 +544,8 @@ export class SingleArmDumbbellRowFlow {
       torso: m('torso'),
       elev0: m('elev'),
       // Hanging elbow / wrist below the torso line, × torso length.
-      restDepth: clamp(m('depth'), 0.3, 1.2),
-      restWristDepth: clamp(m('wristDepth'), 0.6, 2.2),
+      restDepth: clamp(m('depth'), ROW_REST.depth.min, ROW_REST.depth.max),
+      restWristDepth: clamp(m('wristDepth'), ROW_REST.wristDepth.min, ROW_REST.wristDepth.max),
       // Hanging elbow offset along the back (+ = behind the shoulder).
       restBack: clamp(m('back'), -0.4, 0.4),
       // Far shoulder offset across the back; null when it was not visible enough.
@@ -499,10 +553,16 @@ export class SingleArmDumbbellRowFlow {
     };
     this._calibBySide[this._side] = this._calib;
     this._calibSamples = [];
+    this._hangPeak = newRowHangPeak();
   }
 
   // ── READY ────────────────────────────────────────────────────────────────
   _tickReady(g, now) {
+    // No settle gate — start counting immediately.
+    if (g) {
+      this._enterActiveFromMovement(g, now);
+      return this._tickActive(g, now, 0, false);
+    }
     const elapsed = now - this._readyStart;
     if (elapsed >= SR_CFG.ready_min_sec && (!this._voiceBusy() || elapsed >= SR_CFG.ready_max_sec)) {
       // Recalibrating mid-set (working-side change) keeps the set's counts.
@@ -585,6 +645,7 @@ export class SingleArmDumbbellRowFlow {
     // Readiness gate: a poorly visible arm is treated as hidden — no counting,
     // no form metrics. The tracker drops the rep after `arm_missing_abort_sec`.
     const visible = this._confidence >= SR_CFG.min_view_confidence && g.arm.ok;
+    if (visible) adaptRowHangRest(this._calib, this._hangPeak, g);
     const res = rep.update(g, this._calib, now, visible);
 
     if (!visible) {

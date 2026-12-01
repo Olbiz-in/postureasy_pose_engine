@@ -1,9 +1,12 @@
-// ─── usePushUpFlow.js ─────────────────────────────────────────────────────────
-// Push-up exercise state machine hook.
-// No stance phases — arms visible → start counting + posture feedback immediately.
+// ─── PushUpFlow.js ────────────────────────────────────────────────────────────
+// Push-up exercise state machine.
+// Soft hand-stance setup: cue wrist placement, but if the user starts the rep
+// we skip stance and count / coach immediately (no hard barrier).
 //
 // States:
 //   WAITING_FOR_PERSON  — no upper body detected
+//   SETUP_STANCE        — soft hand check (bypass on movement)
+//   READY_TO_START      — @deprecated alias kept for older UI checks
 //   EXERCISE_ACTIVE     — rep counting + posture feedback
 //   DONE                — all target reps complete
 //
@@ -12,14 +15,15 @@
 
 import { VoiceManager } from '../../core/voiceManager.js';
 import { primeSetIntro } from '../../core/sessionVoice.js';
+import { nowSec } from '../../core/landmarks.js';
 import {
-  PUSHUP_CFG, PUSHUP_VOICE_MSG,
+  PUSHUP_CFG, PUSHUP_VOICE_MSG, PUSHUP_FEEDBACK,
   PUSHUP_COLOR_GREEN, PUSHUP_COLOR_AMBER, PUSHUP_COLOR_RED,
 } from './config.js';
 import {
   PushUpRepTracker,
   pushupLandmarksVisible, pushupPostureLandmarksVisible,
-  evaluatePushUpPosture,
+  evaluatePushUpPosture, checkWristAlignment,
 } from './PushUpRepTracker.js';
 import {
   createEmptyRepAccumulator,
@@ -29,11 +33,18 @@ import {
   partitionPushUpCueKeys,
 } from './repErrorPriority.js';
 import { RepeatMistakeGate } from '../common/repeatMistakeGate.js';
+import {
+  announceRepNow,
+  buildCoachCues,
+  gatedMistakeText,
+  mistakesCoachingAllowed,
+} from '../common/liveCoaching.js';
 
 // ── Phase constants ────────────────────────────────────────────────────────────
 export const PUSHUP_PHASE = {
   WAITING_FOR_PERSON: 'pu_waiting_for_person',
-  /** @deprecated Kept for older UI checks; flow no longer enters this phase. */
+  SETUP_STANCE:       'pu_setup_stance',
+  /** @deprecated Kept for older UI checks; maps to SETUP_STANCE behavior. */
   READY_TO_START:     'pu_ready_to_start',
   EXERCISE_ACTIVE:    'pu_exercise_active',
   DONE:               'pu_done',
@@ -41,12 +52,22 @@ export const PUSHUP_PHASE = {
 
 const VOICE_CD_MS    = 10_000;  // 10-second cooldown (same spec as squats)
 const DO_REP_ONE_MSG = 'Do rep one.';
+const STANCE_CUES = [
+  'wrist_left_inner', 'wrist_left_outer', 'wrist_right_inner', 'wrist_right_outer',
+];
 
 function selectLiveErrorKey(postureResult) {
   if (!postureResult?.cueKeys?.length) return null;
   const { tooDeep, posture } = partitionPushUpCueKeys(postureResult.cueKeys);
   if (tooDeep.length) return selectTooDeepCaptureKey(tooDeep);
   return selectHighestPriorityPostureError(posture);
+}
+
+function firstStanceCue(cueKeys) {
+  for (const key of STANCE_CUES) {
+    if (cueKeys.includes(key)) return key;
+  }
+  return cueKeys[0] || null;
 }
 
 function _baseResult(phase, overrides = {}) {
@@ -58,6 +79,8 @@ function _baseResult(phase, overrides = {}) {
     statusKind:     'info',
     boneColor:      PUSHUP_COLOR_GREEN,
     activeFeedback: '',
+    mistake:        '',
+    feedback:       '',
     repCount:       0,
     elbowAngle:     0,
     pushupState:    'UP',
@@ -65,6 +88,7 @@ function _baseResult(phase, overrides = {}) {
     sustainedCues:  null,
     runAnalysis:    false,
     pushupTracker:  null,
+    stanceResult:   null,
     ...overrides,
   };
 }
@@ -82,8 +106,12 @@ export class PushUpFlow {
     this._phase = PUSHUP_PHASE.WAITING_FOR_PERSON;
     this._repCount = 0;
     this._activeFeedback = '';
+    this._mistakeText = '';
+    this._announcedValidRep = 0;
+    this._setupBeginSent = false;
     this._startVoiceSent = false;
     this._doneVoiceSent = false;
+    this._stancePassSince = -1;
     this._lastLiveCueKey = '';
     PUSHUP_CFG.pushup_max_reps = targetReps;
     primeSetIntro(this._voice, {
@@ -106,6 +134,28 @@ export class PushUpFlow {
     this._phase = newPhase;
   }
 
+  _enterExercise({ stanceOk = false } = {}) {
+    if (!this._startVoiceSent) {
+      this._startVoiceSent = true;
+      if (stanceOk) {
+        this._speakQueued(PUSHUP_VOICE_MSG.stance_ok, { key: 'pu_stance_ok' });
+      } else {
+        this._speak(PUSHUP_VOICE_MSG.start_exercise, {
+          key: 'pu_start_exercise', cooldownMs: 0, immediate: true,
+        });
+      }
+      this._speakQueued(DO_REP_ONE_MSG, { key: 'pu_do_rep_one' });
+    }
+    this._stancePassSince = -1;
+    this._advancePhase(PUSHUP_PHASE.EXERCISE_ACTIVE);
+  }
+
+  /** True when the user has started lowering into a push-up (soft stance escape). */
+  _movementStarted(elbowAngle) {
+    const startAt = PUSHUP_CFG.stance_movement_start_angle ?? 140;
+    return Number.isFinite(elbowAngle) && elbowAngle < startAt;
+  }
+
   setTargetReps(n) {
     this._targetReps = n;
     PUSHUP_CFG.pushup_max_reps = n;
@@ -114,6 +164,7 @@ export class PushUpFlow {
   toTrackerState(fr) {
     const level = fr.statusKind === 'fail' || fr.statusKind === 'warn' ? 'warn' : 'ok';
     const colors = { ok: 'rgb(34,211,166)', warn: 'rgb(245,158,11)', fail: 'rgb(239,68,68)' };
+    const setup = fr.phase === PUSHUP_PHASE.SETUP_STANCE || fr.phase === PUSHUP_PHASE.READY_TO_START;
     return {
       exerciseId: 'pushup',
       repCount: fr.repCount ?? this._repCount,
@@ -122,22 +173,33 @@ export class PushUpFlow {
       formScore: 100,
       ready: [PUSHUP_PHASE.EXERCISE_ACTIVE, PUSHUP_PHASE.DONE].includes(fr.phase),
       posture: fr.postureResult?.primaryColorKey === 'red' ? 'incorrect' : 'correct',
-      cues: [{ level, text: fr.activeFeedback || fr.status || 'Tracking…' }],
+      cues: buildCoachCues({
+        status: fr.activeFeedback || fr.status || 'Tracking…',
+        statusKind: fr.statusKind,
+        mistakeText: fr.mistake || null,
+      }),
       feedback: fr.activeFeedback || null,
       skeletonColor: fr.boneColor || colors[level] || colors.ok,
       elbowAngle: fr.elbowAngle,
       flowPhase: fr.phase,
       pushupTracker: fr.pushupTracker,
       postureResult: fr.postureResult,
+      stanceResult: fr.stanceResult,
+      setupPhase: setup,
     };
   }
 
   tick(landmarks) {
     const rep = this._rep;
     const cur = this._phase;
+    const now = nowSec();
 
-    // ══ WAITING_FOR_PERSON — arms visible → start counting immediately (no stance) ══
-    if (cur === PUSHUP_PHASE.WAITING_FOR_PERSON || cur === PUSHUP_PHASE.READY_TO_START) {
+    // ══ WAITING_FOR_PERSON / SETUP — no stance gate; count immediately ═══════
+    if (
+      cur === PUSHUP_PHASE.WAITING_FOR_PERSON
+      || this._phase === PUSHUP_PHASE.SETUP_STANCE
+      || this._phase === PUSHUP_PHASE.READY_TO_START
+    ) {
       if (!landmarks || !pushupLandmarksVisible(landmarks)) {
         this._speak(PUSHUP_VOICE_MSG.no_person, { key: 'pu_no_person', cooldownMs: VOICE_CD_MS });
         return _baseResult(PUSHUP_PHASE.WAITING_FOR_PERSON, {
@@ -145,14 +207,8 @@ export class PushUpFlow {
           pushupTracker: rep,
         });
       }
-      if (!this._startVoiceSent) {
-        this._startVoiceSent = true;
-        this._speak(PUSHUP_VOICE_MSG.start_exercise, {
-          key: 'pu_start_exercise', cooldownMs: 0, immediate: true,
-        });
-        this._speakQueued(DO_REP_ONE_MSG, { key: 'pu_do_rep_one' });
-      }
-      this._advancePhase(PUSHUP_PHASE.EXERCISE_ACTIVE);
+      this._stancePassSince = -1;
+      this._enterExercise({ stanceOk: false });
       // Fall through to EXERCISE_ACTIVE on the same frame.
     }
 
@@ -183,6 +239,12 @@ export class PushUpFlow {
           this._repAccum = createEmptyRepAccumulator();
           this._lastLiveCueKey = '';
           this._mistakeGate.startRep();
+          // Valid bottom reached → announce "Rep N" while they push up.
+          const n = rep.count + 1;
+          if (n > this._announcedValidRep) {
+            this._announcedValidRep = n;
+            announceRepNow((text, opts) => this._speak(text, opts), n, `pu_rep_${n}`);
+          }
         }
 
         if (pushupPostureLandmarksVisible(landmarks)) {
@@ -193,12 +255,26 @@ export class PushUpFlow {
           }
         }
 
-        // ── Rep completed — prompt next rep immediately (squat pattern) ─────
+        // ── Rep completed ───────────────────────────────────────────────────
         if (stateBefore === 'DOWN' && rep.state === 'UP' && rep.count > prevCount) {
           const n = rep.count;
           this._repCount = n;
           repCompleteErrors = [...this._repAccum.cues, ...this._repAccum.tooDeepKeys];
-          this._mistakeGate.endRep(repCompleteErrors);
+          const repeated = this._mistakeGate.endRep(repCompleteErrors);
+
+          if (n > this._announcedValidRep) {
+            this._announcedValidRep = n;
+            announceRepNow((text, opts) => this._speak(text, opts), n, `pu_rep_${n}`);
+          }
+
+          if (mistakesCoachingAllowed(n - 1) && repeated[0]) {
+            const msg = PUSHUP_VOICE_MSG[repeated[0]] || PUSHUP_FEEDBACK[repeated[0]];
+            if (msg) {
+              this._speak(msg, { key: `pu_rep_${n}_${repeated[0]}`, cooldownMs: VOICE_CD_MS });
+              this._activeFeedback = msg;
+              this._mistakeText = msg;
+            }
+          }
 
           const target = this._targetReps;
           if (target > 0 && n >= target) {
@@ -213,29 +289,29 @@ export class PushUpFlow {
               poseDetected: true, landmarks,
               status: 'Exercise complete!', statusKind: 'ok',
               repCount: n, elbowAngle, pushupState: rep.state,
-              activeFeedback: 'Well done!', runAnalysis: false,
+              activeFeedback: 'Well done!', mistake: '', feedback: 'Well done!',
+              runAnalysis: false,
               pushupTracker: rep, postureResult, repCompleteErrors,
             });
           }
 
-          const nextRep = n + 1;
-          this._speakQueued(`Do rep ${nextRep}.`, { key: `pu_do_rep_${nextRep}` });
           this._repAccum = createEmptyRepAccumulator();
           this._lastLiveCueKey = '';
-          this._activeFeedback = '';
+          if (!this._mistakeText) this._activeFeedback = '';
         }
       } else if (pushupPostureLandmarksVisible(landmarks)) {
         postureResult = evaluatePushUpPosture(landmarks, elbowAngle, rep.state);
       }
 
-      // ── Live feedback during the rep (immediate voice, squat-style cooldown) ──
-      if (rep.state === 'DOWN' && postureResult) {
+      // Live feedback during the rep — only after first completed rep.
+      if (mistakesCoachingAllowed(rep.count) && rep.state === 'DOWN' && postureResult) {
         const liveKey = selectLiveErrorKey({ cueKeys: this._mistakeGate.filter(postureResult.cueKeys) });
         if (liveKey) {
           const liveMsg = PUSHUP_VOICE_MSG[liveKey];
           if (liveMsg) {
             feedbackText = liveMsg;
             this._activeFeedback = liveMsg;
+            this._mistakeText = liveMsg;
             this._speak(liveMsg, { key: `pu_live_${liveKey}`, cooldownMs: VOICE_CD_MS });
             this._lastLiveCueKey = liveKey;
           }
@@ -250,6 +326,7 @@ export class PushUpFlow {
         else if (postureResult.skeletonColorKey === 'yellow') boneColor = PUSHUP_COLOR_AMBER;
       }
 
+      const mistake = gatedMistakeText(rep.count, this._mistakeText) || '';
       return _baseResult(PUSHUP_PHASE.EXERCISE_ACTIVE, {
         poseDetected: true, landmarks, boneColor,
         status: feedbackText || this._activeFeedback || (rep.state === 'DOWN' ? 'Lowering…' : 'Pushing up…'),
@@ -257,6 +334,8 @@ export class PushUpFlow {
         repCount: rep.count, elbowAngle, pushupState: rep.state,
         postureResult,
         activeFeedback: feedbackText || this._activeFeedback,
+        mistake,
+        feedback: feedbackText || this._activeFeedback,
         runAnalysis: true,
         pushupTracker: rep,
         repCompleteErrors,
@@ -280,10 +359,14 @@ export class PushUpFlow {
     this._repAccum = createEmptyRepAccumulator();
     this._mistakeGate.reset();
     this._phase          = PUSHUP_PHASE.WAITING_FOR_PERSON;
+    this._setupBeginSent = false;
     this._startVoiceSent = false;
     this._doneVoiceSent  = false;
+    this._stancePassSince = -1;
     this._repCount = 0;
     this._activeFeedback = '';
+    this._mistakeText = '';
+    this._announcedValidRep = 0;
     this._lastLiveCueKey = '';
     PUSHUP_CFG.pushup_max_reps = this._targetReps;
     console.log('[PushUpFlow] Reset to WAITING_FOR_PERSON');

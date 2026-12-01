@@ -22,6 +22,13 @@ import {
 } from './config.js';
 import { LandmarkSmoother } from '../common/landmarkSmoother.js';
 import { RepeatMistakeGate } from '../common/repeatMistakeGate.js';
+import { announceRepNow, mistakesCoachingAllowed } from '../common/liveCoaching.js';
+import {
+  adaptRaiseHangRest,
+  clampRaiseRestSample,
+  newBilateralHangPeak,
+  provisionalRaiseRest,
+} from '../common/hangRestCalib.js';
 import { firstByPriority, median, clamp, fmt } from '../common/math.js';
 import { buildGeometry, evaluateStance, facingRatio, armLift } from './poseChecks.js';
 import { FrontRaiseRepTracker, summarizeFrontRaise } from './FrontRaiseRepTracker.js';
@@ -106,6 +113,8 @@ export class FrontRaiseFlow {
     this._final = null;
     this._frameNo = 0;
     this._debugHeaderSent = false;
+    this._announcedValidRep = 0;
+    this._hangPeak = newBilateralHangPeak();
   }
 
   // ── Voice helpers ────────────────────────────────────────────────────────
@@ -152,10 +161,41 @@ export class FrontRaiseFlow {
 
   /** Form mistakes are overlay-only for front raise — never voiced. */
   _setMistake(key, now, holdSec) {
+    if (!mistakesCoachingAllowed(this._rep.attempts.length)) return;
     const text = FR_FEEDBACK[key];
     if (!text) return;
     this._mistake = text;
     this._mistakeUntil = now + holdSec;
+  }
+
+  /** Soft stance escape: wrists clearly leaving the hang → start counting now. */
+  _movementStarted(g) {
+    if (!g?.left?.ok || !g?.right?.ok) return false;
+    const start = FR_CFG.rest_wrist_default * (1 - FR_CFG.lift_start);
+    return g.left.wristDy < start && g.right.wristDy < start;
+  }
+
+  _enterActiveFromMovement(g, now) {
+    if (this._calibSamples.length >= 3) this._calibrate();
+    else {
+      this._calib = {
+        sw: g.sw,
+        torso: g.torsoDist,
+        tilt0: (g.ls.y - g.rs.y) / g.sw,
+        ...provisionalRaiseRest(g, FR_CFG),
+      };
+      this._calibSamples = [];
+    }
+    // Never seed peaks from defaults — a mid-raise start would freeze rest too high.
+    this._hangPeak = newBilateralHangPeak();
+    adaptRaiseHangRest(this._calib, this._hangPeak, g);
+    this._rep.startSet(this._currentSet);
+    this._mistakeGate.reset();
+    this._phase = FR_PHASE.ACTIVE;
+    this._lastMoveAt = now;
+    this._notExSince = -1;
+    this._activityReason = 'fr_rep_in_progress';
+    this._stancePassSince = -1;
   }
 
   _setFeedback(text, now, holdSec = FEEDBACK_HOLD_SEC) {
@@ -300,11 +340,6 @@ export class FrontRaiseFlow {
 
   // ── SETUP_STANCE ─────────────────────────────────────────────────────────
   _tickSetup(g, now) {
-    if (!this._setupBeginSent) {
-      this._setupBeginSent = true;
-      this._speak(FR_VOICE_MSG.setup_begin, { key: 'fr_setup_begin', cooldownMs: 0, immediate: true });
-    }
-
     if (!g) {
       this._stancePassSince = -1;
       this._calibSamples = [];
@@ -315,6 +350,11 @@ export class FrontRaiseFlow {
         stanceResult: { ok: false, cueKeys: ['fr_no_person'], checks: {} },
       });
     }
+
+    // No stance gate — person visible → count immediately.
+    this._setupBeginSent = true;
+    this._enterActiveFromMovement(g, now);
+    return this._tickActive(g, now, 0, false);
 
     const st = evaluateStance(g);
 
@@ -369,18 +409,26 @@ export class FrontRaiseFlow {
   _calibrate() {
     const s = this._calibSamples;
     const m = (k) => median(s.map((x) => x[k]));
+    const L = clampRaiseRestSample(m('eL'), m('wL'));
+    const R = clampRaiseRestSample(m('eR'), m('wR'));
     this._calib = {
       sw: m('sw'),
       torso: m('torso'),
       tilt0: m('tilt'),
-      restElbow: { left: clamp(m('eL'), 0.5, 1.6), right: clamp(m('eR'), 0.5, 1.6) },
-      restWrist: { left: clamp(m('wL'), 1.0, 2.6), right: clamp(m('wR'), 1.0, 2.6) },
+      restElbow: { left: L.elbow, right: R.elbow },
+      restWrist: { left: L.wrist, right: R.wrist },
     };
     this._calibSamples = [];
+    this._hangPeak = newBilateralHangPeak();
   }
 
   // ── READY ────────────────────────────────────────────────────────────────
   _tickReady(g, now) {
+    // No settle gate — start counting immediately.
+    if (g) {
+      this._enterActiveFromMovement(g, now);
+      return this._tickActive(g, now, 0, false);
+    }
     const elapsed = now - this._readyStart;
     if (elapsed >= FR_CFG.ready_min_sec && (!this._voiceBusy() || elapsed >= FR_CFG.ready_max_sec)) {
       this._rep.startSet(this._currentSet);
@@ -442,6 +490,7 @@ export class FrontRaiseFlow {
       });
     }
 
+    adaptRaiseHangRest(this._calib, this._hangPeak, g);
     const res = rep.update(g, this._calib, now);
     if (rep.inProgress) this._lastMoveAt = now;
     this._mistakeGate.track(rep.inProgress);
@@ -449,8 +498,22 @@ export class FrontRaiseFlow {
     this._setActivity(exercising, exercising ? 'fr_rep_in_progress' : 'fr_arms_resting', now);
     if (exercising) this._activeSec += dt;
 
+    // Valid height (both sides at top) → announce "Rep N" mid-rep.
+    if (res.topSides.length >= 2) {
+      const n = rep.count + 1;
+      if (n > this._announcedValidRep) {
+        this._announcedValidRep = n;
+        announceRepNow(
+          (text, opts) => this._speak(text, opts),
+          n,
+          `fr_rep_${this._currentSet}_${n}`,
+        );
+      }
+    }
+
     const sustained = rep.inProgress ? this._sustained(res.liveKeys, now) : this._sustained([], now);
-    const shownLive = this._mistakeGate.filter(sustained);
+    const coachOk = mistakesCoachingAllowed(rep.attempts.length);
+    const shownLive = coachOk ? this._mistakeGate.filter(sustained) : [];
     const primaryLive = shownLive.includes('fr_too_high')
       ? 'fr_too_high'
       : shownLive[0] || null;
@@ -504,18 +567,24 @@ export class FrontRaiseFlow {
     const rep = this._rep;
     const issue = this._mistakeGate.endRep(a.issues)[0] || null;
     const setDone = this._targetReps > 0 && rep.setCount >= this._targetReps;
+    const coachOk = mistakesCoachingAllowed(Math.max(0, rep.attempts.length - 1));
 
-    // The count is the only thing front raise ever says during the workout.
-    this._speak(`Rep ${a.repInSet}`, {
-      key: `fr_rep_${this._currentSet}_${a.repInSet}`, cooldownMs: 0, immediate: true,
-    });
+    // Prefer mid-rep announce; fallback if they somehow finished without a top tick.
+    if (a.repInSet > this._announcedValidRep) {
+      this._announcedValidRep = a.repInSet;
+      announceRepNow(
+        (text, opts) => this._speak(text, opts),
+        a.repInSet,
+        `fr_rep_${this._currentSet}_${a.repInSet}`,
+      );
+    }
 
     const setPart = this._targetSets > 0 ? `Set ${this._currentSet} of ${this._targetSets}, ` : '';
     const repPart = this._targetReps > 0 ? `Rep ${a.repInSet} of ${this._targetReps}` : `Rep ${a.repInSet}`;
     this._setBanner(`${setPart}${repPart}${a.clean ? ' ✓' : ''}`, now, 2.0);
-    if (issue) this._setFeedback(FR_FEEDBACK[issue], now);
+    if (coachOk && issue) this._setFeedback(FR_FEEDBACK[issue], now);
     else if (!a.issues.length) this._setFeedback('Good rep!', now);
-    if (issue) this._setMistake(issue, now, REP_MISTAKE_HOLD_SEC);
+    if (coachOk && issue) this._setMistake(issue, now, REP_MISTAKE_HOLD_SEC);
     return setDone;
   }
 

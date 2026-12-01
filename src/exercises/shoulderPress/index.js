@@ -9,6 +9,7 @@ import {
   drawStanceGuides, drawTorsoLeanGuides, drawShoulderLevelGuides,
   drawAllToleranceGuides, drawHeightBar, drawScoreChip,
 } from './draw';
+import { drawFeedback } from '../common/hud.js';
 
 function createShoulderPressTracker(options = {}) {
   const flow = new ShoulderPressFlow(options);
@@ -93,6 +94,13 @@ function createShoulderPressTracker(options = {}) {
         });
         drawHeightBar(ctx, lastState?.progress ?? 0, w, h, mirrored);
         drawScoreChip(ctx, lastState?.formSummary, fr.lastRep, w, mirrored);
+        drawFeedback(ctx, {
+          mistake: fr.mistake || '',
+          feedback: fr.feedback || fr.activeFeedback || '',
+          status: fr.status || '',
+          statusKind: fr.statusKind,
+          sustainedCues: fr.mistake ? [fr.mistake] : [],
+        }, w, h, mirrored);
       }
     },
   };

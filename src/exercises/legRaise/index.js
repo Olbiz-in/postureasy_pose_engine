@@ -10,6 +10,7 @@ import { LegRaiseFlow, LGR_PHASE } from './LegRaiseFlow.js';
 import { LGR_STATE } from './LegRaiseRepTracker.js';
 import { LGR_FEEDBACK } from './config.js';
 import { drawLegRaiseOverlay } from './draw.js';
+import { buildCoachCues } from '../common/liveCoaching.js';
 
 export function legRaiseRepEvent(a) {
   return {
@@ -37,10 +38,11 @@ export function legRaiseRepEvent(a) {
 
 function toTrackerState(fr) {
   const active = fr.phase === LGR_PHASE.ACTIVE;
-  const warn = fr.statusKind === 'fail' || fr.statusKind === 'warn';
-  const cues = [];
-  if (fr.mistake) cues.push({ level: 'bad', text: fr.mistake });
-  cues.push({ level: warn ? 'warn' : 'ok', text: fr.feedback || fr.status || 'Tracking…' });
+  const cues = buildCoachCues({
+    status: fr.feedback || fr.status || 'Tracking…',
+    statusKind: fr.statusKind,
+    mistakeText: fr.mistake || null,
+  });
 
   return {
     exerciseId: 'leg-raise-side',

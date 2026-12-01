@@ -77,12 +77,15 @@ export class ViolationTracker {
 // SquatRepTracker
 // ---------------------------------------------------------------------------
 export class SquatRepTracker {
-  static ENTER_FRAC  = 0.40;
+  // Front-view 2D hip–knee gap shrinks less than side-view. 0.40 missed real
+  // front reps (gap bottomed near ~0.40× standing); 0.50 still needs a clear dip.
+  static ENTER_FRAC  = 0.50;
   static FULL_FRAC   = 0.25;
   static RETURN_FRAC = 0.92;
   static MIN_STAND_GAP  = 0.05;
   static MIN_DOWN_SEC   = 0.18;
-  static MAX_LR_ASYM_FRAC = 0.45;
+  // Mild L/R asymmetry is common in front view / phone video — don't kill reps.
+  static MAX_LR_ASYM_FRAC = 0.70;
   static TOO_DEEP_GAP    = -0.02;
 
   static DESCEND_FAST_MAX = 2.0;
@@ -248,6 +251,8 @@ export class SquatRepTracker {
   }
   get depthPct() { return this._depthPct; }
   get inSquat() { return this._inSquat; }
+  /** True once this in-progress squat has crossed the full-depth line. */
+  get reachedFull() { return this._reachedFull; }
   get tooDeep() { return this._tooDeep; }
   get partialWarn() { return nowSec() - this._lastPartialT < 2.0; }
   get fixedStartLineY() { return this._fixedStartLineY; }

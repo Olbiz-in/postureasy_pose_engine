@@ -27,6 +27,13 @@ import {
 } from './config.js';
 import { LandmarkSmoother } from '../common/landmarkSmoother.js';
 import { RepeatMistakeGate } from '../common/repeatMistakeGate.js';
+import { mistakesCoachingAllowed } from '../common/liveCoaching.js';
+import {
+  adaptCurlHangRest,
+  CURL_REST,
+  newBilateralHangPeak,
+  provisionalCurlRest,
+} from '../common/hangRestCalib.js';
 import { firstByPriority, median, clamp, clamp01, fmt } from '../common/math.js';
 import { buildCurlGeometry, evaluateCurlStance, facingRatio, curlProgress } from './poseChecks.js';
 import { DumbbellCurlRepTracker, summarizeDumbbellCurl } from './DumbbellCurlRepTracker.js';
@@ -108,6 +115,7 @@ export class DumbbellCurlFlow {
     // Rep number spoken at mid-curl commit (≥ min_count_rom); skip re-speak at bottom.
     this._spokenCommitRep = null;
     this._spokenUnevenForRep = null;
+    this._hangPeak = newBilateralHangPeak(['span', 'elbow']);
   }
 
   /**
@@ -143,6 +151,7 @@ export class DumbbellCurlFlow {
   /** Gated form cue — currently only uneven arms is voiced (after 2 consecutive). */
   _speakGatedMistake(key) {
     if (!key || key !== 'dc_arms_uneven') return false;
+    if (!mistakesCoachingAllowed(this._rep.attempts.length)) return false;
     const n = this._rep.setCount;
     if (this._spokenUnevenForRep === n) return false;
     this._spokenUnevenForRep = n;
@@ -172,10 +181,49 @@ export class DumbbellCurlFlow {
 
   /** Form mistakes are on-screen only — never voiced. */
   _setMistake(key, now, holdSec) {
+    if (!mistakesCoachingAllowed(this._rep.attempts.length)) return;
     const text = this._issueText(key);
     if (!text) return;
     this._mistake = text;
     this._mistakeUntil = now + holdSec;
+  }
+
+  /** Soft stance escape: wrists clearly curling up → start counting now. */
+  _movementStarted(g) {
+    if (!g?.left?.ok || !g?.right?.ok) return false;
+    const need = DC_CFG.curl_start ?? 0.25;
+    const rest = DC_CFG.rest_span_default ?? 1.05;
+    const startDy = rest * (1 - need);
+    return g.left.wristDy < startDy && g.right.wristDy < startDy;
+  }
+
+  _enterActiveFromMovement(g, now) {
+    if (this._calibSamples.length >= 3) this._calibrate();
+    else if (!this._calib) {
+      const seeded = provisionalCurlRest(g, DC_CFG);
+      this._calib = {
+        sw: g.sw,
+        torso: g.torsoDist,
+        tilt0: (g.ls.y - g.rs.y) / g.sw,
+        ...seeded,
+        restElbowOut: {
+          left: g.left?.ok ? g.left.elbowOut : 0,
+          right: g.right?.ok ? g.right.elbowOut : 0,
+        },
+        restWristY: { left: g.left.wrist.y, right: g.right.wrist.y },
+        restElbowY: { left: g.left.elbow.y, right: g.right.elbow.y },
+      };
+      this._calibSamples = [];
+    }
+    this._hangPeak = newBilateralHangPeak(['span', 'elbow']);
+    adaptCurlHangRest(this._calib, this._hangPeak, g);
+    this._rep.startSet(this._currentSet);
+    this._mistakeGate.reset();
+    this._phase = DC_PHASE.ACTIVE;
+    this._lastMoveAt = now;
+    this._notExSince = -1;
+    this._activityReason = 'dc_rep_in_progress';
+    this._stancePassSince = -1;
   }
 
   _setFeedback(text, now, holdSec = FEEDBACK_HOLD_SEC) {
@@ -344,6 +392,10 @@ export class DumbbellCurlFlow {
       });
     }
 
+    // No stance gate — person visible → count immediately.
+    this._enterActiveFromMovement(g, now);
+    return this._tickActive(g, now, 0, false);
+
     const st = evaluateCurlStance(g);
 
     if (!st.ok) {
@@ -403,18 +455,30 @@ export class DumbbellCurlFlow {
       torso: m('torso'),
       tilt0: m('tilt'),
       // REST_SPAN: resting wrist-to-shoulder vertical distance, × torso length.
-      restSpan: { left: clamp(m('sL'), 0.6, 1.6), right: clamp(m('sR'), 0.6, 1.6) },
-      restElbow: { left: clamp(m('eL'), 0.25, 1.0), right: clamp(m('eR'), 0.25, 1.0) },
+      restSpan: {
+        left: clamp(m('sL'), CURL_REST.span.min, CURL_REST.span.max),
+        right: clamp(m('sR'), CURL_REST.span.min, CURL_REST.span.max),
+      },
+      restElbow: {
+        left: clamp(m('eL'), CURL_REST.elbow.min, CURL_REST.elbow.max),
+        right: clamp(m('eR'), CURL_REST.elbow.min, CURL_REST.elbow.max),
+      },
       restElbowOut: { left: clamp(m('oL'), -0.6, 0.8), right: clamp(m('oR'), -0.6, 0.8) },
       // Pixel values at calibration time (reference / debug only).
       restWristY: { left: m('wyL'), right: m('wyR') },
       restElbowY: { left: m('eyL'), right: m('eyR') },
     };
     this._calibSamples = [];
+    this._hangPeak = newBilateralHangPeak(['span', 'elbow']);
   }
 
   // ── READY ────────────────────────────────────────────────────────────────
   _tickReady(g, now) {
+    // No settle gate — start counting immediately.
+    if (g) {
+      this._enterActiveFromMovement(g, now);
+      return this._tickActive(g, now, 0, false);
+    }
     const elapsed = now - this._readyStart;
     if (elapsed >= DC_CFG.ready_min_sec && (!this._voiceBusy() || elapsed >= DC_CFG.ready_max_sec)) {
       this._rep.startSet(this._currentSet);
@@ -484,6 +548,7 @@ export class DumbbellCurlFlow {
       });
     }
 
+    adaptCurlHangRest(this._calib, this._hangPeak, g);
     const res = rep.update(g, this._calib, now);
     if (rep.inProgress) this._lastMoveAt = now;
     this._mistakeGate.track(rep.inProgress);

@@ -11,6 +11,7 @@ import {
   drawAllStanceToleranceGuides,
   drawSquatRepOverlay,
 } from './draw';
+import { drawFeedback } from '../common/hud.js';
 
 function createSquatTracker(options = {}) {
   const flow = new SquatFlow(options);
@@ -85,6 +86,17 @@ function createSquatTracker(options = {}) {
           ctx, lastFr.squatTracker, hip.x, hip.y, kneeMid.x, kneeMid.y, sw, frame.width, frame.height,
         );
       }
+
+      // One gated mistake box + status — same HUD as lateral / leg raise.
+      const mirrored = frame.mirrored !== false;
+      drawFeedback(ctx, {
+        mistake: lastFr.mistake || '',
+        feedback: lastFr.feedback || lastFr.activeFeedback || '',
+        status: lastFr.status || '',
+        statusKind: lastFr.statusKind,
+        banner: lastFr.banner || '',
+        sustainedCues: lastFr.mistake ? [lastFr.mistake] : [],
+      }, frame.width, frame.height, mirrored);
     },
   };
 }

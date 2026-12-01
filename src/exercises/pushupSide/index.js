@@ -7,12 +7,20 @@ import { VoiceManager } from '../../core/voiceManager.js';
 import { primeSetIntro } from '../../core/sessionVoice.js';
 import { createScoreAverager } from '../../core/repScoring';
 import { RepeatMistakeGate } from '../common/repeatMistakeGate.js';
+import {
+  announceRepNow,
+  buildCoachCues,
+  gatedMistakeText,
+  mistakesCoachingAllowed,
+} from '../common/liveCoaching.js';
+import { drawFeedback } from '../common/hud.js';
 import { SIDE_PUSHUP_CFG, SIDE_PUSHUP_FEEDBACK, FORM_COLORS } from './config';
 import { scoreSidePushUpRep } from './repScore';
 import { drawSidePushUpGuides } from './draw';
 import {
   SidePushUpRepTracker,
   sidePushupArmLandmarksVisible,
+  sidePushupLandmarksVisible,
   sidePushupPostureLandmarksVisible,
   evaluateSidePushUpPosture,
 } from './SidePushUpRepTracker';
@@ -22,6 +30,8 @@ const DO_REP_ONE_MSG = 'Do rep one.';
 
 const VOICE_MSG = {
   no_person: 'No person detected.',
+  setup_begin: 'Turn sideways so your full profile is visible.',
+  stance_ok: 'Side profile looks good. Start the exercise.',
   start_exercise: 'Start the exercise.',
   done: 'Congratulations. You finished every rep.',
 };
@@ -64,9 +74,15 @@ function createSidePushUpTracker(options = {}) {
   let cycleMinAngle = 180;
   let hipDevSum = 0;
   let hipDevN = 0;
+  let setupBeginSent = false;
   let readyVoiceSent = false;
   let doneVoiceSent = false;
   let lastLiveCueKey = '';
+  let stancePassSince = -1;
+  /** Soft setup finished (pass or movement bypass). Never re-blocks counting. */
+  let exerciseStarted = false;
+  let announcedValidRep = 0;
+  let mistakeText = '';
 
   if (Number(options.targetReps) > 0) {
     SIDE_PUSHUP_CFG.pushup_max_reps = Number(options.targetReps);
@@ -86,6 +102,25 @@ function createSidePushUpTracker(options = {}) {
     return Math.max(0, Math.min(1, (180 - angle) / (180 - lo)));
   }
 
+  function enterExercise({ stanceOk = false } = {}) {
+    exerciseStarted = true;
+    stancePassSince = -1;
+    if (!readyVoiceSent) {
+      readyVoiceSent = true;
+      if (stanceOk) {
+        speakQueued(VOICE_MSG.stance_ok, { key: 'side_pu_stance_ok' });
+      } else {
+        speak(VOICE_MSG.start_exercise, { key: 'side_pu_start', cooldownMs: 0, immediate: true });
+      }
+      speakQueued(DO_REP_ONE_MSG, { key: 'side_pu_do_rep_one' });
+    }
+  }
+
+  function movementStarted(elbowAngle) {
+    const startAt = SIDE_PUSHUP_CFG.stance_movement_start_angle ?? 145;
+    return Number.isFinite(elbowAngle) && elbowAngle < startAt;
+  }
+
   return {
     reset() {
       rep.reset();
@@ -97,9 +132,14 @@ function createSidePushUpTracker(options = {}) {
       cycleMinAngle = 180;
       hipDevSum = 0;
       hipDevN = 0;
+      setupBeginSent = false;
       readyVoiceSent = false;
       doneVoiceSent = false;
       lastLiveCueKey = '';
+      stancePassSince = -1;
+      exerciseStarted = false;
+      announcedValidRep = 0;
+      mistakeText = '';
       voice.cancel();
       voice.resetCooldowns();
     },
@@ -109,15 +149,15 @@ function createSidePushUpTracker(options = {}) {
     },
 
     update(landmarks) {
-      // No stance / side-pose gate — arms visible → count + mistakes immediately.
+      // Arms are enough to track — full side profile is a soft stance check only.
       if (!landmarks || !sidePushupArmLandmarksVisible(landmarks)) {
         speak(VOICE_MSG.no_person, { key: 'side_pu_no_person', cooldownMs: VOICE_CD_MS });
         return {
           repCount: rep.count,
-          phase: 'idle',
+          phase: exerciseStarted ? (rep.state === 'DOWN' ? 'down' : 'up') : 'idle',
           progress: 0,
           formScore: scores.value,
-          ready: false,
+          ready: exerciseStarted,
           cues: [{ level: 'info', text: 'Get into push-up position' }],
           feedback: null,
           repEvent: null,
@@ -128,13 +168,13 @@ function createSidePushUpTracker(options = {}) {
         };
       }
 
-      if (!readyVoiceSent) {
-        readyVoiceSent = true;
-        speak(VOICE_MSG.start_exercise, { key: 'side_pu_start', cooldownMs: 0, immediate: true });
-        speakQueued(DO_REP_ONE_MSG, { key: 'side_pu_do_rep_one' });
+      const elbowAngle = rep.updateAngle(landmarks);
+
+      // No stance gate — arms visible → count immediately.
+      if (!exerciseStarted) {
+        enterExercise({ stanceOk: false });
       }
 
-      const elbowAngle = rep.updateAngle(landmarks);
       const visibleSide = rep.visibleSide;
       const stateBefore = rep.state;
       const completed = rep.detectAndCount(elbowAngle);
@@ -143,11 +183,17 @@ function createSidePushUpTracker(options = {}) {
         repErrorKeys = new Set();
         downStartT = nowSec();
         mistakeGate.startRep();
+        const n = rep.count + 1;
+        if (n > announcedValidRep) {
+          announcedValidRep = n;
+          announceRepNow(speak, n, `side_pu_rep_${n}`);
+        }
       }
       if (cycleStartT < 0 && elbowAngle < SIDE_PUSHUP_CFG.up_threshold) cycleStartT = nowSec();
       if (cycleStartT >= 0) cycleMinAngle = Math.min(cycleMinAngle, elbowAngle);
 
       let posture = null;
+      const coachOk = mistakesCoachingAllowed(rep.count);
       if (sidePushupPostureLandmarksVisible(landmarks, visibleSide)) {
         const evalState = stateBefore === 'DOWN' ? 'DOWN' : rep.state;
         posture = evaluateSidePushUpPosture(landmarks, elbowAngle, evalState, visibleSide);
@@ -157,11 +203,12 @@ function createSidePushUpTracker(options = {}) {
           hipDevN += 1;
         }
 
-        // Live voice during the rep
-        const primaryKey = mistakeGate.claim(posture.cueKeys[0]) ? posture.cueKeys[0] : '';
+        // Live voice during the rep — only after first completed rep.
+        const primaryKey = coachOk && mistakeGate.claim(posture.cueKeys[0]) ? posture.cueKeys[0] : '';
         if (primaryKey && primaryKey !== lastLiveCueKey) {
           const msg = SIDE_PUSHUP_FEEDBACK[primaryKey];
           if (msg) {
+            mistakeText = msg;
             speak(msg, { key: `side_pu_live_${primaryKey}`, cooldownMs: VOICE_CD_MS });
           }
         }
@@ -179,8 +226,16 @@ function createSidePushUpTracker(options = {}) {
         const primary = selectPrimaryError(repErrorKeys);
         const good = primary == null;
         const shown = selectPrimaryError(mistakeGate.endRep([...repErrorKeys]));
-        if (shown) feedback = SIDE_PUSHUP_FEEDBACK[shown.key] || shown.label;
-        else if (good) feedback = `Rep ${n} — nice work!`;
+        if (n > announcedValidRep) {
+          announcedValidRep = n;
+          announceRepNow(speak, n, `side_pu_rep_${n}`);
+        }
+        if (mistakesCoachingAllowed(n - 1) && shown) {
+          feedback = SIDE_PUSHUP_FEEDBACK[shown.key] || shown.label;
+          mistakeText = feedback;
+        } else if (good) {
+          feedback = `Rep ${n} — nice work!`;
+        }
         const scored = scoreSidePushUpRep({
           errors: [...repErrorKeys],
           durationSec,
@@ -189,20 +244,16 @@ function createSidePushUpTracker(options = {}) {
         });
         scores.push(scored.score);
 
-        if (shown) {
+        if (mistakesCoachingAllowed(n - 1) && shown) {
           speakQueued(SIDE_PUSHUP_FEEDBACK[shown.key] || shown.label, {
             key: `side_pu_rep_${n}_${shown.key}`,
           });
-        } else if (good) {
-          speakQueued(`Rep ${n}. Nice work!`, { key: `side_pu_rep_${n}_good` });
         }
 
         const target = SIDE_PUSHUP_CFG.pushup_max_reps;
         if (target > 0 && n >= target && !doneVoiceSent) {
           doneVoiceSent = true;
           speakQueued(VOICE_MSG.done, { key: 'side_pu_done' });
-        } else if (n < target || target <= 0) {
-          speakQueued(`Do rep ${n + 1}.`, { key: `side_pu_do_rep_${n + 1}` });
         }
 
         repEvent = {
@@ -223,18 +274,19 @@ function createSidePushUpTracker(options = {}) {
         hipDevN = 0;
       }
 
-      // On-screen coach always shows the live form cue; voice stays behind
-      // RepeatMistakeGate (repeat-only) so it does not nag every frame.
-      const cues = [];
-      if (posture && posture.primaryColorKey === 'red' && posture.primaryMessage) {
-        cues.push({ level: 'bad', text: posture.primaryMessage });
-      } else if (posture && posture.primaryColorKey === 'yellow' && posture.primaryMessage) {
-        cues.push({ level: 'warn', text: posture.primaryMessage });
-      } else if (rep.state === 'DOWN') {
-        cues.push({ level: 'ok', text: 'Lower with control — keep your back straight' });
-      } else {
-        cues.push({ level: 'ok', text: 'Push to full extension' });
+      let status = 'Push to full extension';
+      let statusKind = 'ok';
+      if (rep.state === 'DOWN') status = 'Lower with control — keep your back straight';
+      if (coachOk && posture?.primaryColorKey === 'red' && posture.primaryMessage) {
+        status = posture.primaryMessage;
+        statusKind = 'warn';
+        mistakeText = posture.primaryMessage;
+      } else if (coachOk && posture?.primaryColorKey === 'yellow' && posture.primaryMessage) {
+        status = posture.primaryMessage;
+        statusKind = 'warn';
       }
+      const mistake = gatedMistakeText(rep.count, mistakeText) || '';
+      const cues = buildCoachCues({ status, statusKind, mistakeText: mistake || null });
 
       const skeletonColor = posture ? FORM_COLORS[posture.skeletonColorKey] || FORM_COLORS.green : FORM_COLORS.green;
 
@@ -245,7 +297,10 @@ function createSidePushUpTracker(options = {}) {
         formScore: scores.value,
         ready: true,
         cues,
-        feedback,
+        feedback: feedback || status,
+        mistake,
+        status,
+        statusKind,
         repEvent,
         skeletonColor,
         elbowAngle: +elbowAngle.toFixed(1),
@@ -260,6 +315,14 @@ function createSidePushUpTracker(options = {}) {
         elbowAngle: state?.elbowAngle ?? rep.smoothAngle,
         visibleSide: state?.visibleSide || rep.visibleSide,
       });
+      const mirrored = frame.mirrored === true;
+      drawFeedback(ctx, {
+        mistake: state?.mistake || '',
+        feedback: state?.feedback || '',
+        status: state?.status || '',
+        statusKind: state?.statusKind,
+        sustainedCues: state?.mistake ? [state.mistake] : [],
+      }, frame.width, frame.height, mirrored);
     },
   };
 }

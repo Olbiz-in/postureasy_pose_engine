@@ -8,6 +8,7 @@ import { PushUpFlow, PUSHUP_PHASE } from './PushUpFlow';
 import { calculateElbowAngle, pushupLandmarksVisible } from './PushUpRepTracker';
 import { createPushUpRepWindow } from './repScore';
 import { drawPushUpToleranceLines, drawPushUpDepthGuide } from './draw';
+import { drawFeedback } from '../common/hud.js';
 
 function createPushUpTracker(options = {}) {
   const flow = new PushUpFlow(options);
@@ -63,13 +64,24 @@ function createPushUpTracker(options = {}) {
 
     draw(ctx, landmarks, frame) {
       if (!landmarks || !lastFr) return;
-      if (lastFr.phase === PUSHUP_PHASE.EXERCISE_ACTIVE || lastFr.runAnalysis) {
+      const setup = lastFr.phase === PUSHUP_PHASE.SETUP_STANCE
+        || lastFr.phase === PUSHUP_PHASE.READY_TO_START;
+      if (setup || lastFr.phase === PUSHUP_PHASE.EXERCISE_ACTIVE || lastFr.runAnalysis) {
         drawPushUpToleranceLines(ctx, landmarks, frame.width, frame.height);
         const rep = lastFr.pushupTracker;
-        if (rep) {
+        if (rep && !setup) {
           drawPushUpDepthGuide(ctx, landmarks, rep.smoothAngle, rep.state, frame.width, frame.height);
         }
       }
+      const mirrored = frame.mirrored !== false;
+      drawFeedback(ctx, {
+        mistake: lastFr.mistake || '',
+        feedback: lastFr.feedback || lastFr.activeFeedback || '',
+        status: lastFr.status || '',
+        statusKind: lastFr.statusKind,
+        banner: lastFr.banner || '',
+        sustainedCues: lastFr.mistake ? [lastFr.mistake] : [],
+      }, frame.width, frame.height, mirrored);
     },
   };
 }

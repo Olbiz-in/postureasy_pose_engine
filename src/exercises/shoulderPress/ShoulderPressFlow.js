@@ -25,6 +25,12 @@ import {
 } from './poseChecks.js';
 import { ShoulderPressRepTracker, selectPrimaryError } from './ShoulderPressRepTracker.js';
 import { RepeatMistakeGate } from '../common/repeatMistakeGate.js';
+import {
+  announceRepNow,
+  buildCoachCues,
+  gatedMistakeText,
+  mistakesCoachingAllowed,
+} from '../common/liveCoaching.js';
 
 export const SP_PHASE = {
   WAITING_FOR_PERSON: 'sp_waiting_for_person',
@@ -116,9 +122,12 @@ export class ShoulderPressFlow {
     this._pendingInstructionKey = '';
     this._pendingInstructionSince = -1;
     this._activeFeedback = '';
+    this._mistakeText = '';
     this._doneVoiceSent = false;
     this._halfwayVoiceSent = false;
     this._lastSeenRep = 0;
+    this._announcedValidRep = 0;
+    this._wasAtTop = false;
   }
 
   // ── Voice helpers ────────────────────────────────────────────────────────
@@ -212,7 +221,11 @@ export class ShoulderPressFlow {
       formSummary: summary,
       ready: [SP_PHASE.EXERCISE_ACTIVE, SP_PHASE.DONE, SP_PHASE.READY_TO_START].includes(fr.phase),
       posture: fr.sustainedCues?.length ? 'incorrect' : 'correct',
-      cues: [{ level, text: fr.activeFeedback || fr.status || 'Tracking…' }],
+      cues: buildCoachCues({
+        status: fr.activeFeedback || fr.status || 'Tracking…',
+        statusKind: fr.statusKind,
+        mistakeText: fr.mistake || null,
+      }),
       feedback: fr.activeFeedback || null,
       skeletonColor: fr.boneColor,
       elbowAngle: fr.elbowAngle,
@@ -239,15 +252,13 @@ export class ShoulderPressFlow {
 
     switch (this._phase) {
       case SP_PHASE.WAITING_FOR_PERSON:
-        return this._tickWaiting(g, now, common);
       case SP_PHASE.FEET_CHECK:
-        return this._tickFeet(g, now, lostLong, common);
       case SP_PHASE.SHOULDER_CHECK:
-        return this._tickShoulders(g, now, lostLong, common);
       case SP_PHASE.GET_READY:
-        return this._tickGetReady(g, now, lostLong, common);
       case SP_PHASE.READY_TO_START:
-        return this._tickReadyToStart(g, now, lostLong, common);
+        // No stance gate — person visible → count immediately.
+        if (!g) return this._tickWaiting(g, now, common);
+        return this._enterExerciseFromMovement(g, now, common);
       case SP_PHASE.EXERCISE_ACTIVE:
         return this._tickActive(g, now, lostLong, common);
       default:
@@ -287,6 +298,9 @@ export class ShoulderPressFlow {
   }
 
   _tickFeet(g, now, lostLong, common) {
+    if (g && this._movementStarted(g)) {
+      return this._enterExerciseFromMovement(g, now, common);
+    }
     if (!g) {
       if (lostLong) this._phase = SP_PHASE.WAITING_FOR_PERSON;
       this._setupPassSince = -1;
@@ -340,6 +354,9 @@ export class ShoulderPressFlow {
   }
 
   _tickShoulders(g, now, lostLong, common) {
+    if (g && this._movementStarted(g)) {
+      return this._enterExerciseFromMovement(g, now, common);
+    }
     if (!g) {
       if (lostLong) this._phase = SP_PHASE.WAITING_FOR_PERSON;
       this._setupPassSince = -1;
@@ -391,6 +408,10 @@ export class ShoulderPressFlow {
       });
     }
 
+    if (this._movementStarted(g)) {
+      return this._enterExerciseFromMovement(g, now, common);
+    }
+
     const racked = isRacked(g) && g.angle <= SP_CFG.bottom_angle_relaxed_max;
     if (!racked) {
       this._rackSince = -1;
@@ -425,6 +446,22 @@ export class ShoulderPressFlow {
     });
   }
 
+  /** Soft stance escape — user already pressing during setup. */
+  _movementStarted(g) {
+    return !!(g && Number.isFinite(g.angle) && g.angle >= SP_CFG.partial_up_angle);
+  }
+
+  _enterExerciseFromMovement(g, now, common) {
+    this._doRepOneVoiceSent = true;
+    this._phase = SP_PHASE.EXERCISE_ACTIVE;
+    this._setupPassSince = -1;
+    this._rackSince = -1;
+    this._speak(SP_VOICE_MSG.do_rep_one || DO_REP_ONE_MSG, {
+      key: 'sp_do_rep_one', cooldownMs: 0, immediate: true,
+    });
+    return this._tickActive(g, now, false, common);
+  }
+
   /** Squat / push-up pattern: settle, queue "Do rep one", then start counting. */
   _tickReadyToStart(g, now, lostLong, common) {
     if (!g) {
@@ -436,6 +473,10 @@ export class ShoulderPressFlow {
       return _baseResult(SP_PHASE.READY_TO_START, {
         ...common, status: 'Stay in front of the camera', statusKind: 'warn',
       });
+    }
+
+    if (this._movementStarted(g)) {
+      return this._enterExerciseFromMovement(g, now, common);
     }
 
     const elapsed = now - this._readyStart;
@@ -483,12 +524,24 @@ export class ShoulderPressFlow {
     const inPress = rep.state !== 'WAITING';
     const posture = inPress ? evaluatePressPosture(g, { zone }) : null;
     const prevCount = rep.count;
+    const wasAtTop = this._wasAtTop;
     const res = rep.update(g, now, posture?.cueKeys || []);
     this._mistakeGate.track(rep.state !== 'WAITING');
+    const coachOk = mistakesCoachingAllowed(rep.count);
     const liveKeys = [...(posture?.cueKeys || []), res.liveDepthCue].filter(Boolean);
     const sustained = inPress ? this._sustained(liveKeys, now) : this._sustained([], now);
-    const shownEvent = this._mistakeGate.claim(res.event) ? res.event : null;
-    const shownSustained = this._mistakeGate.filter(sustained);
+    const shownEvent = coachOk && this._mistakeGate.claim(res.event) ? res.event : null;
+    const shownSustained = coachOk ? this._mistakeGate.filter(sustained) : [];
+
+    // Valid lockout → announce "Rep N" while they lower.
+    if (rep.state === 'TOP' && !wasAtTop) {
+      const n = rep.count + 1;
+      if (n > this._announcedValidRep) {
+        this._announcedValidRep = n;
+        announceRepNow((text, opts) => this._speak(text, opts), n, `sp_rep_${n}`);
+      }
+    }
+    this._wasAtTop = rep.state === 'TOP';
 
     let feedbackText = '';
 
@@ -497,31 +550,38 @@ export class ShoulderPressFlow {
       feedbackText = SP_FEEDBACK[shownEvent] || '';
       this._speakQueued(SP_VOICE_MSG[shownEvent], { key: `sp_evt_${shownEvent}`, cooldownMs: 6000 });
       this._lastLiveCueAt = now;
+      this._mistakeText = feedbackText;
     }
 
-    // Live correction — one message, highest priority; does not cancel "Do rep N".
+    // Live correction — one message, highest priority.
     const primary = firstByPriority(shownSustained, SP_LIVE_PRIORITY);
     if (primary && !shownEvent) {
       feedbackText = SP_FEEDBACK[primary] || feedbackText;
       this._speakLiveCue(primary, now);
+      this._mistakeText = feedbackText;
     }
 
-    // ── Rep completed — same pattern as squat / push-up ────────────────────
+    // ── Rep completed ─────────────────────────────────────────────────────
     if (rep.count > prevCount || res.rep) {
+      this._wasAtTop = false;
       const result = res.rep || rep.lastRep;
       const done = this._onRepComplete(result, now);
       if (done) {
         return _baseResult(SP_PHASE.DONE, {
           ...common, repCount: rep.count, pressState: rep.state, lastRep: rep.lastRep,
           poseDetected: true, geometry: g, elbowAngle: rep.smoothAngle,
-          status: 'Exercise complete!', statusKind: 'ok', activeFeedback: 'Well done!',
+          status: 'Exercise complete!', statusKind: 'ok',
+          activeFeedback: 'Well done!', mistake: '', feedback: 'Well done!',
           repCompleted: result,
         });
       }
     }
 
     if (feedbackText) this._activeFeedback = feedbackText;
-    else if (!shownSustained.length) this._activeFeedback = '';
+    else if (!shownSustained.length) {
+      this._activeFeedback = '';
+      if (!coachOk) this._mistakeText = '';
+    }
 
     let boneColor = SP_COLOR_GREEN;
     if (sustained.length) boneColor = SP_COLOR_RED;
@@ -532,6 +592,7 @@ export class ShoulderPressFlow {
     else if (rep.state === 'TOP') status = 'Lower with control…';
     else status = 'Press up…';
 
+    const mistake = gatedMistakeText(rep.count, this._mistakeText) || '';
     return _baseResult(SP_PHASE.EXERCISE_ACTIVE, {
       ...common,
       repCount: rep.count,
@@ -542,16 +603,19 @@ export class ShoulderPressFlow {
       boneColor,
       elbowAngle: rep.smoothAngle,
       postureResult: posture,
-      sustainedCues: sustained,
+      sustainedCues: shownSustained,
       status: this._activeFeedback || status,
       statusKind: shownSustained.length || shownEvent ? 'warn' : 'ok',
       activeFeedback: this._activeFeedback,
+      mistake,
+      feedback: this._activeFeedback,
       repCompleted: res.rep,
     });
   }
 
   /**
-   * After every completed rep: queue optional fault, then "Do rep N" (squat/pushup).
+   * After every completed rep: optional gated fault cue (no "Do rep N" prompt —
+   * count was already spoken at the top).
    * @returns {boolean} true when the target rep count has been reached.
    */
   _onRepComplete(result, now) {
@@ -561,14 +625,19 @@ export class ShoulderPressFlow {
     if (n <= this._lastSeenRep) return false;
     this._lastSeenRep = n;
 
+    if (n > this._announcedValidRep) {
+      this._announcedValidRep = n;
+      announceRepNow((text, opts) => this._speak(text, opts), n, `sp_rep_${n}`);
+    }
+
     const target = this._targetReps;
 
-    // Rep-level faults known only at finalize — queue so they play before "Do rep N".
     const repLevel = ['sp_press_higher', 'sp_not_low_enough', 'sp_rep_fast', 'sp_too_deep'];
     const err = selectPrimaryError(this._mistakeGate.endRep(result.errors));
-    if (err && repLevel.includes(err) && SP_VOICE_MSG[err]) {
+    if (mistakesCoachingAllowed(n - 1) && err && repLevel.includes(err) && SP_VOICE_MSG[err]) {
       this._speakQueued(SP_VOICE_MSG[err], { key: `sp_rep_${err}_${n}`, cooldownMs: VOICE_CD_MS });
       this._activeFeedback = SP_FEEDBACK[err] || this._activeFeedback;
+      this._mistakeText = SP_FEEDBACK[err] || this._mistakeText;
       this._lastLiveCueAt = now;
     }
 
@@ -590,9 +659,6 @@ export class ShoulderPressFlow {
       this._speakQueued(SP_VOICE_MSG.halfway, { key: 'sp_halfway' });
     }
 
-    // Prompt next rep — identical wording to squat / push-up.
-    const nextRep = n + 1;
-    this._speakQueued(`Do rep ${nextRep}.`, { key: `sp_do_rep_${nextRep}` });
     return false;
   }
 

@@ -48,6 +48,11 @@ export const PUSHUP_CFG = {
 
   min_visibility: 0.55,
   pushup_max_reps: 0, // 0 = unlimited (target reps handled by app layer)
+
+  // Soft setup (hand stance) — advisory only; movement skips the hold.
+  stance_hold_sec: 1.0,
+  // Elbow angle below this while still "UP" means the user started the rep.
+  stance_movement_start_angle: 140,
 };
 
 // Human-readable coaching lines keyed by posture cue.
@@ -74,6 +79,8 @@ export const FORM_COLORS = {
 
 export const PUSHUP_VOICE_MSG = {
   no_person: 'No person detected.',
+  setup_begin: 'Set your hands under your shoulders.',
+  stance_ok: 'Hand position looks good. Start the exercise.',
   start_exercise: 'Start the exercise.',
   ready_to_start: 'Start the exercise. Do rep one.',
   done: 'Congratulations. You finished every rep.',
