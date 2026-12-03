@@ -24,7 +24,7 @@ export {
 export { default as LiveExercise } from './react/LiveExercise.jsx';
 export { useLiveExercise } from './react/useLiveExercise.js';
 
-export { VoiceManager, configureVoiceManager } from './core/voiceManager.js';
+export { VoiceManager, configureVoiceManager, hasCustomVoiceAdapter } from './core/voiceManager.js';
 export { speech, createSpeech, unlockSpeech } from './core/speechSynth.js';
 export { setIntroLine, primeSetIntro, holdDurationWords,
   setCompleteLine, holdSetCompleteLine, formAccuracyLine, nextSetHintLine,

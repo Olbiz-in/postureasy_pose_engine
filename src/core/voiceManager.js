@@ -6,6 +6,16 @@ function createBrowserSpeechAdapter() {
 
   function buildUtterance(text, onEnd) {
     const utt = new SpeechSynthesisUtterance(text);
+    utt.lang = 'en-IN';
+    // Prefer an Indian-English voice when the browser/OS offers one.
+    try {
+      const voices = window.speechSynthesis.getVoices?.() || [];
+      const norm = (v) => (v.lang || '').replace('_', '-');
+      const indian = voices.find((v) => norm(v) === 'en-IN') || voices.find((v) => /^en[-_]IN/i.test(v.lang || ''));
+      if (indian) utt.voice = indian;
+    } catch {
+      /* voice list unavailable — the en-IN lang hint still applies */
+    }
     utt.rate = 0.88;
     utt.pitch = 1.0;
     utt.volume = 1.0;
@@ -37,11 +47,18 @@ function createBrowserSpeechAdapter() {
 }
 
 let createVoiceAdapter = () => createBrowserSpeechAdapter();
+let customVoiceAdapterInstalled = false;
 
 export function configureVoiceManager({ adapterFactory } = {}) {
-  createVoiceAdapter = typeof adapterFactory === 'function'
+  customVoiceAdapterInstalled = typeof adapterFactory === 'function';
+  createVoiceAdapter = customVoiceAdapterInstalled
     ? adapterFactory
     : () => createBrowserSpeechAdapter();
+}
+
+/** True when the host app installed its own voice channel (e.g. backend TTS). */
+export function hasCustomVoiceAdapter() {
+  return customVoiceAdapterInstalled;
 }
 
 export class VoiceManager {

@@ -13,7 +13,7 @@
 // Only rep windows are scored. Time spent NOT DOING EXERCISE (arms resting,
 // turned away, out of frame) never counts toward active time or any metric.
 
-import { VoiceManager } from '../../core/voiceManager.js';
+import { VoiceManager, hasCustomVoiceAdapter } from '../../core/voiceManager.js';
 import { speech } from '../../core/speechSynth.js';
 import { primeSetIntro } from '../../core/sessionVoice.js';
 import { nowSec } from '../../core/landmarks.js';
@@ -137,13 +137,18 @@ export class LateralRaiseFlow {
   }
 
   // -- Voice helpers --------------------------------------------------------
-  // Voice routing. All speech is generated in the browser (Web Speech, Indian
-  // English preferred) so nothing waits on the backend:
+  // Voice routing. When the host app installed its own voice channel
+  // (configureVoiceManager — backend Google TTS in the web/mobile apps), all
+  // speech goes through VoiceManager so the voice/accent is the host's
+  // (Indian English). Web Speech cannot promise an Indian accent: most
+  // browsers have no en-IN voice and silently fall back to en-US.
+  // Standalone hosts keep the in-browser path (Web Speech, Indian English
+  // preferred):
   //   - counts  -> priority 'count' (never skipped, interrupt any cue)
   //   - cues / praise / instructions -> priority 'cue' (one pending, dropped by a count)
   // If Web Speech is unavailable, everything falls back to VoiceManager.
   _useWebSpeech() {
-    return LR_LIVE_VOICE.USE_WEB_SPEECH && this._speech.isSupported();
+    return LR_LIVE_VOICE.USE_WEB_SPEECH && !hasCustomVoiceAdapter() && this._speech.isSupported();
   }
 
   _speak(text, opts = {}) {
