@@ -14,7 +14,7 @@
 // dropped when a count needs the speaker).
 
 const CANCEL_GAP_MS = 50;
-const DEFAULT_CONFIG = { lang: 'en-US', rate: 1.1, volume: 1, pitch: 1 };
+const DEFAULT_CONFIG = { lang: 'en-IN', rate: 1.1, volume: 1, pitch: 1 };
 const FALLBACK_LANGS = ['en-IN', 'en-US', 'en-GB'];
 
 export function createSpeech({

@@ -4,17 +4,36 @@
 function createBrowserSpeechAdapter() {
   const isAvailable = () => typeof window !== 'undefined' && !!window.speechSynthesis;
 
+  /** English only — never Tamil/Hindi/other Indic voices (name can say "India"). */
+  function pickEnglishVoice() {
+    try {
+      const voices = (window.speechSynthesis.getVoices?.() || []).filter(
+        (v) => /^en([-_]|$)/i.test(String(v.lang || '').replace('_', '-')),
+      );
+      if (!voices.length) return null;
+      const norm = (v) => String(v.lang || '').replace('_', '-');
+      return (
+        voices.find((v) => norm(v) === 'en-IN')
+        || voices.find((v) => /^en-IN/i.test(norm(v)))
+        || voices.find((v) => norm(v) === 'en-GB')
+        || voices.find((v) => norm(v) === 'en-US')
+        || voices[0]
+        || null
+      );
+    } catch {
+      return null;
+    }
+  }
+
   function buildUtterance(text, onEnd) {
     const utt = new SpeechSynthesisUtterance(text);
-    utt.lang = 'en-IN';
-    // Prefer an Indian-English voice when the browser/OS offers one.
-    try {
-      const voices = window.speechSynthesis.getVoices?.() || [];
-      const norm = (v) => (v.lang || '').replace('_', '-');
-      const indian = voices.find((v) => norm(v) === 'en-IN') || voices.find((v) => /^en[-_]IN/i.test(v.lang || ''));
-      if (indian) utt.voice = indian;
-    } catch {
-      /* voice list unavailable — the en-IN lang hint still applies */
+    const english = pickEnglishVoice();
+    // Always pin an English voice. Unset voice follows the OS locale (often Tamil).
+    if (english) {
+      utt.voice = english;
+      utt.lang = String(english.lang || 'en-IN').replace('_', '-');
+    } else {
+      utt.lang = 'en-IN';
     }
     utt.rate = 0.88;
     utt.pitch = 1.0;

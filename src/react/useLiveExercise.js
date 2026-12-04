@@ -41,6 +41,25 @@ function speak(text) {
     const u = new SpeechSynthesisUtterance(text);
     u.rate = 1.0;
     u.pitch = 1.0;
+    // English only — never follow the OS default (often Tamil on this market).
+    try {
+      const voices = (window.speechSynthesis.getVoices?.() || []).filter(
+        (v) => /^en([-_]|$)/i.test(String(v.lang || '').replace('_', '-')),
+      );
+      const norm = (v) => String(v.lang || '').replace('_', '-');
+      const english = voices.find((v) => norm(v) === 'en-IN')
+        || voices.find((v) => norm(v) === 'en-US')
+        || voices[0]
+        || null;
+      if (english) {
+        u.voice = english;
+        u.lang = norm(english);
+      } else {
+        u.lang = 'en-IN';
+      }
+    } catch {
+      u.lang = 'en-IN';
+    }
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak(u);
   } catch {
